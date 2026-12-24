@@ -1,0 +1,530 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=25mm]{geometry}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{fancyhdr}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codekw}{RGB}{0,90,140}
+\definecolor{codecom}{RGB}{110,110,110}
+\definecolor{codestr}{RGB}{140,30,30}
+
+\lstdefinestyle{pythonstyle}{
+    backgroundcolor=\color{codebg},
+    commentstyle=\color{codecom}\itshape,
+    keywordstyle=\color{codekw}\bfseries,
+    stringstyle=\color{codestr},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=left,
+    numbersep=6pt,
+    numberstyle=\tiny\color{gray},
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=4,
+    frame=single,
+    rulecolor=\color{gray!40},
+    language=Python
+}
+\lstset{style=pythonstyle}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!50!black,
+    citecolor=blue!50!black,
+    urlcolor=cyan!70!black,
+    pdftitle={Live Assessment and Remediation of a NetFlow/IPFIX Export Pipeline on a Multi-Homed OpenWrt Security Gateway},
+    pdfauthor={Claude (Anthropic) -- Network Operations Analysis}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small SafeGate NetFlow Integration Report}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+
+\title{\textbf{Live Assessment and Remediation of a NetFlow/IPFIX \\ Export Pipeline on a Multi-Homed OpenWrt Security Gateway}}
+\author{Claude (Anthropic) --- Network Operations Analysis}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report presents a live operational assessment of the NetFlow/IPFIX telemetry export pipeline running on a security gateway internally referred to as ``Sgate,'' identified during this study to be a SafeGate Office Standard V2 appliance also reachable under a separate host identity established in prior work. We document the device's hardware, software environment, and the full set of network services it concurrently runs; reconstruct its verified network topology; and provide a source-level account of the custom decoding logic used to bridge kernel-level NetFlow v5/v9/IPFIX export to a downstream XDR/SIEM collector, including the sequence of diagnostic tooling used to reverse-engineer the exporter's wire format during development. A live diagnostic pass uncovered an active fault condition --- the export forwarding process was not running despite the kernel module actively generating telemetry at approximately \(834\) packets per second, resulting in complete loss of exported flow data at the application layer. We detail the diagnostic methodology used to isolate this fault, the remediation applied (migration from an unsupervised background process to a supervised \texttt{procd} service), and empirical verification of the fix.
+\end{abstract}
+
+% ============================================================
+\section{System Under Study}
+\label{sec:device}
+% ============================================================
+
+\subsection{Device Identity}
+
+Prior project documentation referred to this device as ``Sgate'' and identified it as a distinct host reachable via a specific Tailscale mesh address. Live authentication (\texttt{root@192.168.1.1}) determined that address to be stale, and resolved the device's actual identity: it is a single multi-homed appliance already known to this project under a separate identity established in earlier, unrelated work. The device's own release metadata (Table~\ref{tab:device}) confirms it runs \emph{SafeGate} 23.05.3, an OpenWrt-derived distribution, on \emph{Safegate Office Standard V2} hardware --- and cross-referencing its interface configuration against prior session records confirmed this is the same physical appliance previously reached at \texttt{10.1.65.115} under an unrelated task. The Tailscale address referenced in earlier documentation (\texttt{100.68.250.90}) did not respond during this study and does not match the device's currently assigned Tailscale address (\texttt{100.93.253.31}), consistent with address reassignment or documentation drift over time rather than a distinct, offline device.
+
+\begin{table}[h]
+\centering
+\caption{Device identity and hardware configuration}
+\label{tab:device}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Property} & \textbf{Value} \\
+\midrule
+Model & Safegate Office Standard V2 \\
+CPU & Intel Atom N2600 @ 1.60\,GHz (4 logical cores) \\
+Memory & 3.9\,GB total \\
+Storage & SquashFS root (25.8\,MB) + overlay (445\,MB, 11\% used) on \texttt{/dev/sda1} \\
+Operating system & SafeGate 23.05.3 (r23809-234f1a2efa), OpenWrt-derived, x86/64 \\
+Kernel & Linux 5.15.150 \\
+Python runtime & CPython 3.11.7 (\texttt{/usr/bin/python3}) \\
+NetFlow engine & \texttt{ipt\_NETFLOW} 2.5.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Network Topology}
+\label{sec:topology}
+
+The device is multi-homed across five distinct network contexts, summarized in Table~\ref{tab:interfaces}. Of particular note is the path to the XDR/SIEM collector: rather than traversing the open Internet, exported telemetry reaches its destination (\texttt{10.0.12.30}) through a site-to-site FortiGate VPN tunnel (interface \texttt{vpn-fortivpn}). A crontab entry re-asserts the host route \texttt{10.0.12.30/32 via vpn-fortivpn} every two hours, a defensive measure against route loss on tunnel renegotiation --- confirmed still active and correctly resolved at the time of writing.
+
+\begin{table}[h]
+\centering
+\caption{Live interface configuration}
+\label{tab:interfaces}
+\begin{tabular}{@{}lllp{5.5cm}@{}}
+\toprule
+\textbf{Interface} & \textbf{Address} & \textbf{State} & \textbf{Role} \\
+\midrule
+\texttt{eth0} & 10.1.65.115/24 & up & WAN; the address used as the ``attacker'' node in the attack-simulation scenario (Section~\ref{sec:simulation}) \\
+\texttt{eth1} & 192.168.2.2/24 & up & Secondary LAN \\
+\texttt{eth2} & 192.168.1.1/24 & down\textsuperscript{*} & Primary LAN; used for the live session reported here \\
+\texttt{vpn-fortivpn} & 10.212.134.36 & up & FortiGate VPN tunnel; carries all traffic to the XDR collector \\
+\texttt{tailscale0} & 100.93.253.31/32 & up & Mesh VPN overlay \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{-2mm}
+{\footnotesize \textsuperscript{*}Reported link state at the OS level; the interface remained reachable for management access during this session.}
+
+An active reconnaissance sweep conducted by the device against its own subnet identified four additional hosts sharing the \texttt{10.1.65.0/24} address space: a Juniper-fingerprinted default gateway (\texttt{.65}), an HP network printer (\texttt{.71}), a device attributed to a regional telecommunications vendor (\texttt{.72}), and a TP-Link device (\texttt{.73}). This is depicted schematically in Figure~\ref{fig:topology}.
+
+\begin{figure}[h]
+\centering
+\begin{lstlisting}[language={},basicstyle=\ttfamily\scriptsize,frame=single,backgroundcolor=\color{codebg}]
+ 10.1.65.0/24 (monitored WAN-side subnet)          vpn-fortivpn tunnel
+ .65  gateway (Juniper)                            10.212.134.36
+ .71  HP network printer                           (this device's
+ .72  vendor-identified device                       tunnel-side IP)
+ .73  TP-Link device                                      |
+ .115 --- eth0 -----------+                               | route:
+                          |                               | 10.0.12.30/32
+              +-----------v-----------+                   | (re-asserted
+              |   SafeGate device     |                   |  every 2h)
+              |   ipt_NETFLOW 2.5.1   |                   v
+              |   eth1  192.168.2.2/24|          10.0.12.30 : 12055
+              |   eth2  192.168.1.1/24|          XDR / SIEM collector
+              |   tailscale0 .93.253.31        (Elasticsearch-based)
+              +-----------+-----------+
+                          | loopback UDP :2055
+              +-----------v-----------+
+              |  netflow_forwarder.py |
+              |  (procd-supervised)   |
+              +-----------+-----------+
+                          |  UDP CSV, re-encoded
+                          +----------------------> 10.0.12.30:12055
+\end{lstlisting}
+\caption{Verified network topology. The exported flow path traverses a VPN tunnel rather than the open Internet; the collector host coincidentally also hosts an unrelated graph-database component of a separate pipeline within this project.}
+\label{fig:topology}
+\end{figure}
+
+\subsection{Software Environment and Coexisting Services}
+\label{sec:services}
+
+Process-table inspection at the time of assessment showed the device concurrently running a substantially larger set of services than the NetFlow pipeline alone (Table~\ref{tab:services}). This context matters for capacity and risk assessment: the NetFlow export path is one of several concurrently active, resource-competing functions on a single-board Atom N2600 platform, not a dedicated appliance.
+
+\begin{table}[h]
+\centering
+\caption{Concurrently running services observed on the device}
+\label{tab:services}
+\small
+\begin{tabular}{@{}p{3.4cm}p{2.1cm}p{6.9cm}@{}}
+\toprule
+\textbf{Service} & \textbf{Category} & \textbf{Function} \\
+\midrule
+\texttt{netifd}, \texttt{odhcpd} & Core networking & Network interface management; DHCP/RA server \\
+\texttt{mwan3track},\newline\texttt{mwan3rtmon} & Multi-WAN & Multi-WAN link monitoring and route failover (IPv4/IPv6) \\
+\texttt{openfortivpn},\newline\texttt{pppd} & VPN & FortiGate SSL-VPN client establishing \texttt{vpn-fortivpn} \\
+\texttt{tailscaled} & Mesh VPN & Tailscale mesh overlay daemon \\
+\texttt{dnsmasq} & DNS/DHCP & Local resolver and DHCP service \\
+\texttt{nlbwmon} & Monitoring & Per-host bandwidth usage accounting \\
+\texttt{collectd} & Monitoring & System metrics collection \\
+\texttt{snmpd} & Monitoring & SNMP agent \\
+\texttt{uhttpd} & Management & Web-based administration interface \\
+\texttt{dropbear} (×2) & Management & SSH access (two concurrent sessions observed) \\
+\texttt{endpoint\_agent\_\allowbreak native.py},\newline\texttt{start\_py\_\allowbreak discovery.sh} & Discovery & Continuous active host/OS discovery loop (separate subsystem, not part of the NetFlow pipeline) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{NetFlow Export Architecture}
+% ============================================================
+
+The export pipeline consists of three stages (Figure~\ref{fig:pipeline}): kernel-level flow capture via \texttt{ipt\_NETFLOW}, a Python bridging process that normalizes the exported wire format into CSV, and delivery to the collector.
+
+\begin{figure}[h]
+\centering
+\begin{lstlisting}[language={},basicstyle=\ttfamily\scriptsize,frame=single,backgroundcolor=\color{codebg}]
+Routed traffic (FORWARD / INPUT / OUTPUT chains)
+        |
+        v
+ipt_NETFLOW.ko   (kernel module, injected via iptables-legacy)
+        |  UDP, NetFlow v5 / v9 / IPFIX (v10)
+        v
+127.0.0.1:2055
+        |
+        v
+netflow_forwarder.py   (decodes; re-encodes as flat CSV)
+        |  UDP CSV
+        v
+10.0.12.30:12055
+        |
+        v
+XDR / SIEM Collector   (rule-based detection, alerting)
+\end{lstlisting}
+\caption{Three-stage export pipeline.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Rule Injection Mechanism}
+
+Prior documentation asserted that the kernel module hooks directly into the \texttt{x\_tables} layer because the host's default \texttt{iptables} binary --- built against the \texttt{nf\_tables} backend --- cannot load the \texttt{netflow} match target. Live inspection of the boot sequence (\texttt{/etc/rc.local}) revealed the actual mechanism to be more direct: the boot script explicitly invokes \texttt{iptables-legacy}, a parallel binary distributed with this OpenWrt build precisely to retain compatibility with legacy match/target modules, to inject the required \texttt{-j NETFLOW} rules into the \texttt{FORWARD}, \texttt{INPUT}, and \texttt{OUTPUT} chains.
+
+\subsection{Live Kernel Module Configuration}
+
+Table~\ref{tab:module-params} reports the module's runtime parameters as read from \texttt{/sys/module/\allowbreak ipt\_NETFLOW/\allowbreak parameters/} at the time of assessment.
+
+\begin{table}[h]
+\centering
+\caption{Live \texttt{ipt\_NETFLOW} module parameters}
+\label{tab:module-params}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+\texttt{destination} & 127.0.0.1:2055 \\
+\texttt{protocol} & 10 (IPFIX) \\
+\texttt{active\_timeout} & 30\,s \\
+\texttt{inactive\_timeout} & 15\,s \\
+\texttt{refresh\_rate} / \texttt{timeout\_rate} & 20 / 30 (template retransmission cadence) \\
+\texttt{hashsize} & 502{,}708 buckets \\
+\texttt{maxflows} & 2{,}000{,}000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A discrepancy was identified between two independent boot-time configuration mechanisms. The \texttt{/etc/rc.local} script explicitly sets \texttt{active\_timeout=1} and \texttt{inactive\_timeout=10} via \texttt{sysctl}, consistent with kernel log entries recorded at boot; however, the live values reported above (30\,s / 15\,s) do not match. This is attributable to the UCI-managed \texttt{/etc/init.d/ipt\_netflow} service, which executes after \texttt{rc.local} at boot (\texttt{START=99}) and applies its own default values of 30\,s and 15\,s, silently overriding the earlier assignment. While the resulting configuration is not operationally harmful, the redundant and contradictory assignment in \texttt{rc.local} is dead code and is recommended for removal to avoid future misconfiguration risk.
+
+% ============================================================
+\section{Development History and Diagnostic Tooling}
+\label{sec:history}
+% ============================================================
+
+Beyond the production forwarder, the device's \texttt{/root} directory retains a set of single-purpose diagnostic scripts that document the empirical process by which the export format was characterized during development. These were not deleted after use, and their presence, taken together, reconstructs a coherent development timeline (Table~\ref{tab:devscripts}).
+
+\begin{table}[h]
+\centering
+\caption{Diagnostic and exploratory scripts retained on the device}
+\label{tab:devscripts}
+\begin{tabular}{@{}lp{9.5cm}@{}}
+\toprule
+\textbf{Script} & \textbf{Purpose} \\
+\midrule
+\texttt{flow\_sniff.py} & Minimal passive probe using \texttt{SO\_REUSEPORT} to bind alongside the production forwarder on port 2055 without disrupting it, printing the version field and a hex preview of the first packets --- used to confirm, non-disruptively, what protocol version was actually arriving. \\
+\texttt{sflow\_listener.py} & Listener on UDP/6343 (the standard sFlow port), used to rule out sFlow as an alternative or concurrent export format before committing to a NetFlow/IPFIX-specific decoder. \\
+\texttt{fweb\_listener.py} & Multi-port raw capture across TCP/UDP 514, TCP 500, and TCP 443, investigating whether related FortiGate/FortiAnalyzer integration traffic (syslog, IKE, HTTPS) was also arriving at this host. \\
+\texttt{faz\_raw\_listener.py} & A focused successor to the above, capturing raw TCP/UDP traffic on port 514 (syslog) with full hex and ASCII previews --- consistent with an investigation into whether FortiAnalyzer-style log forwarding was present alongside NetFlow. \\
+\texttt{flow\_capture\_final.py} & A bounded one-shot capture tool: listens until 10 IPFIX (v10) records are observed or 55 seconds elapse, then emits the learned templates and decoded records as JSON --- used to obtain a concrete, inspectable sample of the live template and data-set structure. \\
+\texttt{flow\_forwarder\_debug.py} & A verbose, non-production instrumented variant of the eventual decoder: prints every packet's version, sequence number, and export timestamp, together with each template and the first three records per data set, to standard output. This is structurally the direct precursor of the template-caching logic in the production forwarder (Section~\ref{sec:decoding}). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Read together, these scripts indicate that the export format was not assumed but empirically determined: the possibility of sFlow was checked and excluded, the possibility of a parallel FortiAnalyzer/syslog channel was checked, the actual IPFIX template and data-set structure was captured and inspected directly, and a verbose debug decoder was iterated before the final, quiet, production-oriented \texttt{netflow\_forwarder.py} was written. This history is preserved here because the scripts remain on the live filesystem and are easily mistaken for dead or redundant files; they are, in fact, primary evidence of how the current implementation was validated.
+
+% ============================================================
+\section{Decoding Methodology}
+\label{sec:decoding}
+% ============================================================
+
+Unlike NetFlow v5, which uses a fixed 48-byte record layout, NetFlow v9 and IPFIX are template-driven protocols: an exporter transmits a \emph{Template Set} describing a record's field composition (as an ordered list of Information Element identifiers and lengths) prior to transmitting \emph{Data Sets} conforming to that template. The custom forwarder (\texttt{netflow\_forwarder.py}) was extended during prior project work to support this template-based decoding in addition to its original NetFlow v5-only capability. This section documents that decoding logic at the source level, as verified against the live copy of the file running on the device.
+
+\subsection{Information Element Resolution}
+
+Information Element (IE) identifiers are numeric field codes shared between NetFlow v9 (IDs 1--127) and the IANA IPFIX Information Element registry. Listing~\ref{lst:ienames} shows the subset of identifiers resolved by the forwarder; any identifier absent from this table is still correctly decoded --- its byte length is determined from the template, not from this lookup --- but is surfaced under a generic \texttt{field\_\{id\}} label rather than a semantic name.
+
+\begin{lstlisting}[caption={Information Element name resolution table.},label={lst:ienames}]
+IE_NAMES = {
+    1: "bytes", 2: "packets", 4: "protocol", 5: "tos", 6: "tcp_flags",
+    7: "src_port", 8: "src_ip", 9: "src_mask", 10: "input_if",
+    11: "dst_port", 12: "dst_ip", 13: "dst_mask", 14: "output_if",
+    15: "next_hop", 16: "src_as", 17: "dst_as",
+    21: "last_switched", 22: "first_switched",
+    27: "src_ipv6", 28: "dst_ipv6", 29: "src_ipv6_mask", 30: "dst_ipv6_mask",
+    32: "icmp_type", 61: "direction",
+    150: "flow_start_sec", 151: "flow_end_sec",
+    152: "flow_start_ms", 153: "flow_end_ms",
+}
+\end{lstlisting}
+
+\subsection{Template Acquisition}
+
+Because two exporters (or two templates from a single exporter) may independently assign the same numeric template identifier to different field layouts, templates are cached keyed by the composite \((\text{exporter\_ip}, \text{template\_id})\) tuple (Listing~\ref{lst:template}). This design decision is necessary correctness, not defensive redundancy: keying by template identifier alone would permit cross-decoding of unrelated record layouts on any network segment observing more than one flow exporter.
+
+\begin{lstlisting}[caption={Template Set parsing and caching.},label={lst:template}]
+templates = {}  # (exporter_ip, template_id) -> [(ie_id, field_len, enterprise), ...]
+
+def parse_template_set(exporter, data, offset, set_end):
+    while offset + 4 <= set_end:
+        template_id, field_count = struct.unpack('!HH', data[offset:offset + 4])
+        offset += 4
+        fields = []
+        for _ in range(field_count):
+            if offset + 4 > set_end:
+                break
+            ie_id, flen = struct.unpack('!HH', data[offset:offset + 4])
+            offset += 4
+            enterprise = None
+            if ie_id & 0x8000:                # top bit set: vendor-specific IE
+                ie_id &= 0x7FFF
+                if offset + 4 > set_end:
+                    break
+                (enterprise,) = struct.unpack('!I', data[offset:offset + 4])
+                offset += 4
+            fields.append((ie_id, flen, enterprise))
+        templates[(exporter, template_id)] = fields
+\end{lstlisting}
+
+\subsection{Data Record Decoding}
+
+Data Set decoding (Listing~\ref{lst:dataset}) proceeds only once the corresponding template has been observed; records arriving before their template is known are deliberately discarded rather than mis-decoded. This is an inherent characteristic of the protocol rather than an implementation defect: every conformant NetFlow v9/IPFIX collector must tolerate an initial window, bounded by the exporter's configured template refresh interval (Table~\ref{tab:module-params}), during which the first records from a newly observed exporter are unusable.
+
+\begin{lstlisting}[caption={Data Set decoding against a previously learned template.},label={lst:dataset}]
+def parse_data_set(exporter, template_id, data, offset, set_end,
+                    timestamp, sys_uptime, rows):
+    fields = templates.get((exporter, template_id))
+    if not fields:
+        return  # template not yet observed for this exporter
+    if any(flen == 0xFFFF for _, flen, _ in fields):
+        return  # variable-length fields not produced by this exporter
+    record_len = sum(flen for _, flen, _ in fields)
+    if record_len == 0:
+        return
+    pos = offset
+    while pos + record_len <= set_end:
+        rec = {}
+        for ie_id, flen, enterprise in fields:
+            raw = data[pos:pos + flen]
+            pos += flen
+            name = (IE_NAMES.get(ie_id, f"field_{ie_id}")
+                    if enterprise is None else f"ent{enterprise}_field_{ie_id}")
+            rec[name] = decode_field_value(ie_id, raw)
+        rows.append((timestamp, sys_uptime, rec))
+\end{lstlisting}
+
+\subsection{Field-Level Value Decoding}
+
+Listing~\ref{lst:decodefield} shows the dispatch logic applied to each raw field once its byte range has been located by Listing~\ref{lst:dataset}. IPv4 address fields are recognized by Information Element identifier and converted via dotted-quad decoding; IPv6 address fields use standard presentation formatting; all other fixed-width integer fields fall through to big-endian unsigned decoding; and any remaining field width is preserved losslessly as a hexadecimal string rather than being dropped.
+
+\begin{lstlisting}[caption={Field-level value decoding.},label={lst:decodefield}]
+def decode_field_value(ie_id, raw):
+    length = len(raw)
+    if ie_id in (8, 12, 15) and length == 4:
+        return int_to_ip(struct.unpack('!I', raw)[0])
+    if ie_id in (27, 28) and length == 16:
+        return socket.inet_ntop(socket.AF_INET6, raw)
+    if length in (1, 2, 4, 8):
+        return int.from_bytes(raw, 'big')
+    return raw.hex()
+\end{lstlisting}
+
+\subsection{NetFlow v5 Decoding Path}
+
+The forwarder retains its original, structurally simpler NetFlow v5 path (Listing~\ref{lst:v5}) for exporters that have not been reconfigured to v9/IPFIX. Because v5 uses a single fixed 48-byte record layout with no template negotiation, this path requires no caching state and decodes every record unconditionally once the 24-byte header has been consumed.
+
+\begin{lstlisting}[caption={NetFlow v5 decoding path (fixed-layout records).},label={lst:v5}]
+def parse_v5(data, sock_out):
+    if len(data) < 24:
+        return
+    header = struct.unpack('!HHIIIIBBH', data[:24])
+    count, sys_uptime, unix_secs = header[1], header[2], header[3]
+    timestamp = datetime.datetime.fromtimestamp(unix_secs).strftime('%Y-%m-%d %H:%M:%S')
+    offset = 24
+    for _ in range(count):
+        if offset + 48 > len(data):
+            break
+        record = struct.unpack('!IIIHHIIIIHHBBBBHHBBH', data[offset:offset + 48])
+        csv_line = ",".join(str(x) for x in [
+            timestamp, sys_uptime,
+            int_to_ip(record[0]), int_to_ip(record[1]), int_to_ip(record[2]),
+            record[3], record[4], record[5], record[6], record[7], record[8],
+            record[9], record[10], record[12], record[13], record[14],
+            record[15], record[16], record[17], record[18],
+        ])
+        sock_out.sendto(csv_line.encode('utf-8'), (DEST_IP, DEST_PORT))
+        offset += 48
+\end{lstlisting}
+
+\subsection{Top-Level Dispatch}
+
+Listing~\ref{lst:main} shows the process's main loop, which owns the inbound socket and dispatches each received datagram to the appropriate decoding path by inspecting the two-byte version field common to all three protocol variants. This is also the process's sole error boundary: any exception raised while decoding a single packet is caught, logged, and the loop continues --- a malformed or unexpected packet degrades to a logged skip rather than terminating the service.
+
+\begin{lstlisting}[caption={Top-level receive loop and protocol dispatch.},label={lst:main}]
+def main():
+    sock_in = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock_in.bind((LISTEN_IP, LISTEN_PORT))
+    except Exception as e:
+        print(f"Error binding to {LISTEN_PORT}: {e}")
+        sys.exit(1)
+
+    sock_out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    print(f"Forwarding NetFlow v5/v9/IPFIX from {LISTEN_IP}:{LISTEN_PORT} -> {DEST_IP}:{DEST_PORT}")
+
+    while True:
+        try:
+            data, addr = sock_in.recvfrom(8192)
+            if len(data) < 2:
+                continue
+            version = struct.unpack('!H', data[:2])[0]
+            if version == 5:
+                parse_v5(data, sock_out)
+            elif version in (9, 10):
+                parse_v9_or_ipfix(version, data, addr[0], sock_out)
+        except Exception as e:
+            print(f"Error: {e}")
+\end{lstlisting}
+
+The resulting per-record dictionary from the v9/IPFIX path is projected onto a fixed 18-column CSV schema (\texttt{src\_ip}, \texttt{dst\_ip}, \texttt{next\_hop}, \texttt{input\_if}, \texttt{output\_if}, \texttt{packets}, \texttt{bytes}, \texttt{first\_switched}, \texttt{last\_switched}, \texttt{src\_port}, \texttt{dst\_port}, \texttt{tcp\_flags}, \texttt{protocol}, \texttt{tos}, \texttt{src\_as}, \texttt{dst\_as}, \texttt{src\_mask}, \texttt{dst\_mask}), identical in column order to the v5 path shown in Listing~\ref{lst:v5}, ensuring the downstream collector required no modification to accommodate the v9/IPFIX code path.
+
+% ============================================================
+\section{Live Operational Assessment}
+\label{sec:assessment}
+% ============================================================
+
+\subsection{Methodology}
+
+Live assessment was conducted via authenticated SSH access to the device, using a combination of: (i) kernel-exposed statistics at \texttt{/proc/net/stat/ipt\_netflow}; (ii) sysfs module parameters; (iii) process table inspection (\texttt{ps}); (iv) system log inspection (\texttt{logread}); and (v) direct interrogation of boot-time configuration (\texttt{/etc/rc.local}, UCI configuration state). This combination was chosen specifically to distinguish \emph{configured} behavior from \emph{actual runtime} behavior, a distinction that proved material to the central finding of this assessment.
+
+\subsection{Observed Export Load}
+
+At the time of assessment, the kernel module reported active export traffic of approximately \(2.52\times10^{6}\) bits/second and \(834\) packets/second (Table~\ref{tab:live-stats}), indicating the device was under representative production load rather than idle.
+
+\begin{table}[h]
+\centering
+\caption{Live \texttt{ipt\_NETFLOW} statistics snapshot}
+\label{tab:live-stats}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} \\
+\midrule
+Active flows & 897 (peak 49{,}044, 12\,min prior) \\
+Instantaneous rate & 2{,}518{,}592\,bps; 834\,pps \\
+1-minute average & 1{,}468{,}088\,bps; 246\,pps \\
+Total exported & 3{,}464 packets, 4\,MB, 89{,}721 flows \\
+Export socket errors & \texttt{cberr} = 3{,}463 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Fault Identification}
+\label{sec:fault}
+
+The export-socket error counter \texttt{cberr} (``connect-back error,'' incremented when the kernel's UDP export socket receives an ICMP port-unreachable response) was found to be numerically equal to the total count of exported packets. This one-to-one correspondence is diagnostic: it indicates that \emph{every} exported packet was being rejected at the destination, i.e., \texttt{127.0.0.1:2055} had no active listener. Process table inspection confirmed this directly --- no process matching \texttt{netflow\_forwarder.py} was present, despite \texttt{/etc/rc.local} declaring that this process should be launched unconditionally at boot.
+
+Root-cause analysis attributes this to the launch mechanism itself: \texttt{rc.local} starts the forwarder as an unsupervised background job (\texttt{python3 netflow\_forwarder.py \& }) with no process supervision, no crash-restart behavior, and --- notably, this platform's minimal userland lacks both \texttt{nohup} and \texttt{setsid} --- no guaranteed detachment from the parent session under all conditions. The process is therefore a single point of failure with no self-healing property: any exit, for any reason, results in silent, total, and indefinite loss of exported telemetry at the application layer, while the kernel-level export mechanism continues to report nominal operation.
+
+\subsection{Remediation}
+
+The forwarder was migrated from an unsupervised background process to a \texttt{procd}-managed service (Listing~\ref{lst:initscript}), OpenWrt's native process supervisor, with automatic respawn enabled. The corresponding unsupervised launch invocation was removed from \texttt{/etc/rc.local} to eliminate the possibility of a duplicate, port-conflicting instance on subsequent boots.
+
+\begin{lstlisting}[language=bash,caption={Supervised service definition (\texttt{/etc/init.d/netflow\_forwarder}).},label={lst:initscript}]
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/python3 /root/netflow_forwarder.py
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+\end{lstlisting}
+
+Post-remediation verification confirmed: (i) the service reports \texttt{running: true} under \texttt{ubus service list}; (ii) the \texttt{cberr} counter, observed across a five-second interval following remediation, remained constant, confirming the forwarder is now successfully consuming exported packets rather than leaving them unconsumed at the socket layer; (iii) no error output was recorded in the system log following restart.
+
+% ============================================================
+\section{Attack Simulation Methodology}
+\label{sec:simulation}
+% ============================================================
+
+Prior project work defined an attack-simulation scenario intended to validate the downstream SIEM's detection rule set using this device's live export path as the telemetry source, rather than synthetic test data. Table~\ref{tab:simulation} summarizes the four simulated attack phases and their corresponding NetFlow-observable signatures.
+
+\begin{table}[h]
+\centering
+\caption{Attack simulation phases and target detection rules}
+\label{tab:simulation}
+\small
+\begin{tabular}{@{}p{1.8cm}p{2.9cm}p{4.6cm}p{3.2cm}@{}}
+\toprule
+\textbf{Phase} & \textbf{Technique} & \textbf{NetFlow signature} & \textbf{Target alert} \\
+\midrule
+1. Reconnaissance & TCP SYN port scan; subnet sweep & $>$30 distinct destination ports within 5\,s; $>$15 distinct destination IPs within 10\,s from one source & \texttt{PORT\_SCAN},\newline\texttt{IP\_SWEEP} \\
+2. Lateral access & SSH credential brute force & $>$10 flows/minute to port 22, each $<$500 bytes & \texttt{SSH\_BRUTEFORCE} \\
+3. Denial of service & 30{,}000-packet UDP flood & Protocol = 17; $>$5{,}000 packets/second & \texttt{UDP\_FLOOD} \\
+4. C2 / exfiltration & Connections to ports \{4444, 9001, 6667\}; 50\,MB upload & Destination port in known C2 set; outbound transfer $>$20\,MB & \texttt{SUSPICIOUS\_\allowbreak C2\_PORT},\newline\texttt{DATA\_\allowbreak EXFILTRATION} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+An inconsistency in this scenario's specification is noted for completeness: the designated ``attacker'' address (\texttt{10.1.65.115}) is the device's own WAN interface, while the prescribed attack tooling (\texttt{nmap}, \texttt{hydra}, \texttt{hping3}, installed via \texttt{apt-get}) targets a Debian-family Linux distribution incompatible with this device's OpenWrt/BusyBox userland. This suggests the scenario, as documented, presumes a separate attacker host temporarily present on the same subnet rather than execution on the gateway itself; this should be confirmed before any future re-execution of the scenario.
+
+% ============================================================
+\section{Discussion and Limitations}
+% ============================================================
+
+This study relied exclusively on live, non-invasive diagnostic commands and one supervised remediation action (Section~\ref{sec:fault}); no traffic generation, packet capture, or modification of the flow-matching rule set was performed. Consequently, while the forwarder was verified to correctly consume kernel-exported packets post-remediation, end-to-end delivery correctness at the receiving XDR/SIEM collector (\texttt{10.0.12.30:12055}) could not be independently verified, as this study did not have access to that collector. This is identified as the most significant open item arising from this work.
+
+A secondary limitation concerns the boot-configuration inconsistency identified in Section~4.2: while empirically harmless under current configuration values, any future modification to either the UCI-managed initialization script or \texttt{rc.local} without awareness of the other risks reintroducing unintended timeout values.
+
+A third observation, external to the NetFlow pipeline itself, is that this device concurrently performs multi-WAN failover, VPN termination, mesh networking, bandwidth accounting, SNMP, web management, and continuous active network discovery (Table~\ref{tab:services}) on a single dual-core-class Atom platform. None of these were observed to be resource-starved at the time of assessment, but the NetFlow forwarder's prior silent failure demonstrates that this platform's process model provides no isolation guarantee between these roles; a future hardening pass should consider whether process supervision, applied here to the forwarder alone, should be extended uniformly to the device's other unsupervised background scripts.
+
+% ============================================================
+\section{Conclusion}
+% ============================================================
+
+This report has provided a verified, source-grounded account of a NetFlow/IPFIX export pipeline that had, prior to this assessment, been silently non-functional at the application layer despite apparently nominal kernel-level operation --- a failure mode that generic health monitoring restricted to kernel or interface-level metrics would not have detected, since traffic capture, flow accounting, and export attempt counters all continued to increment normally throughout the outage. The distinguishing diagnostic signal was the correspondence between the export packet count and the connection-error count at the socket layer, illustrating the general principle that end-to-end telemetry pipelines require verification at their final consuming stage, not solely at their point of origin. The remediation applied restores telemetry delivery and additionally hardens the pipeline against recurrence through process supervision, a property the original design lacked entirely. The device's retained diagnostic scripts (Section~\ref{sec:history}) further show that the current decoder was arrived at empirically, through direct capture and inspection of the exporter's wire format, rather than assumed from protocol documentation alone.
+
+\end{document}

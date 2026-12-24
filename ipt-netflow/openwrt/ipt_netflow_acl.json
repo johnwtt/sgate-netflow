@@ -1,0 +1,16 @@
+{
+	"luci-app-ipt-netflow": {
+		"description": "Grant access to NetFlow",
+		"read": {
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/proc/net/stat/ipt_netflow": [ "read" ],
+				"/proc/net/arp": [ "read" ]
+			},
+			"ubus": {
+				"luci": [ "getFeatures" ]
+			}
+		},
+		"write": {}
+	}
+}

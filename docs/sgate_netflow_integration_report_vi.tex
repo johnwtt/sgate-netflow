@@ -1,0 +1,543 @@
+\documentclass[11pt,a4paper]{article}
+
+% REQUIRES XeLaTeX or LuaLaTeX -- on Overleaf: Menu > Settings > Compiler > XeLaTeX
+% (pdfLaTeX cannot process \usepackage{fontspec}/{polyglossia} and will fail to compile.)
+\usepackage{fontspec}
+\setmainfont{Noto Serif}
+\usepackage{polyglossia}
+\setmainlanguage{vietnamese}
+
+\usepackage[margin=25mm]{geometry}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{fancyhdr}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codekw}{RGB}{0,90,140}
+\definecolor{codecom}{RGB}{110,110,110}
+\definecolor{codestr}{RGB}{140,30,30}
+
+\lstdefinestyle{pythonstyle}{
+    backgroundcolor=\color{codebg},
+    commentstyle=\color{codecom}\itshape,
+    keywordstyle=\color{codekw}\bfseries,
+    stringstyle=\color{codestr},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=left,
+    numbersep=6pt,
+    numberstyle=\tiny\color{gray},
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=4,
+    frame=single,
+    rulecolor=\color{gray!40},
+    language=Python
+}
+\lstset{style=pythonstyle}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!50!black,
+    citecolor=blue!50!black,
+    urlcolor=cyan!70!black,
+    pdftitle={Danh gia truc tiep va khac phuc su co tuyen xuat NetFlow/IPFIX tren thiet bi gateway OpenWrt da giao dien},
+    pdfauthor={Claude (Anthropic) -- Phan tich Van hanh Mang}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Báo cáo tích hợp NetFlow SafeGate}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+
+\title{\textbf{Đánh giá trực tiếp và khắc phục sự cố tuyến xuất NetFlow/IPFIX \\ trên thiết bị gateway OpenWrt đa giao diện}}
+\author{Claude (Anthropic) --- Phân tích Vận hành Mạng}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Báo cáo này trình bày một đợt đánh giá vận hành trực tiếp (live) đối với tuyến xuất dữ liệu đo từ xa (telemetry) NetFlow/IPFIX đang chạy trên một thiết bị gateway bảo mật được gọi nội bộ là ``Sgate.'' Trong quá trình nghiên cứu, thiết bị này được xác định chính là một máy SafeGate Office Standard V2, vốn cũng có thể truy cập được dưới một định danh máy chủ khác đã được thiết lập trong công việc trước đó. Chúng tôi trình bày phần cứng, môi trường phần mềm, và toàn bộ tập hợp dịch vụ mạng mà thiết bị đang chạy đồng thời; tái dựng lại sơ đồ mạng đã được xác minh; và cung cấp một trình bày ở mức mã nguồn đối với logic giải mã tùy biến dùng để kết nối dữ liệu xuất NetFlow v5/v9/IPFIX ở tầng nhân (kernel) với một bộ thu thập XDR/SIEM ở phía sau, bao gồm cả trình tự công cụ chẩn đoán đã được dùng để dịch ngược (reverse-engineer) định dạng dữ liệu của bên xuất trong quá trình phát triển. Một đợt chẩn đoán trực tiếp đã phát hiện một tình trạng lỗi đang diễn ra --- tiến trình chuyển tiếp (forwarder) không chạy mặc dù mô-đun nhân vẫn đang tích cực sinh ra dữ liệu đo từ xa với tốc độ xấp xỉ \(834\) gói/giây, dẫn đến mất hoàn toàn dữ liệu luồng (flow) đã xuất ở tầng ứng dụng. Chúng tôi trình bày chi tiết phương pháp chẩn đoán dùng để cô lập lỗi này, biện pháp khắc phục đã áp dụng (chuyển từ một tiến trình nền không được giám sát sang một dịch vụ \texttt{procd} có giám sát), và việc kiểm chứng thực nghiệm sau khắc phục.
+\end{abstract}
+
+% ============================================================
+\section{Hệ thống được nghiên cứu}
+\label{sec:device}
+% ============================================================
+
+\subsection{Định danh thiết bị}
+
+Tài liệu dự án trước đây gọi thiết bị này là ``Sgate'' và xác định đây là một máy chủ riêng biệt có thể truy cập qua một địa chỉ Tailscale mesh cụ thể. Việc đăng nhập trực tiếp (\texttt{root@192.168.1.1}) xác định địa chỉ đó đã lỗi thời (stale), và làm rõ định danh thực sự của thiết bị: đây là một thiết bị đa giao diện (multi-homed) duy nhất mà dự án đã biết đến dưới một định danh khác được thiết lập trong công việc trước đó, không liên quan. Dữ liệu metadata phát hành của chính thiết bị (Bảng~\ref{tab:device}) xác nhận thiết bị đang chạy \emph{SafeGate} 23.05.3, một bản phân phối bắt nguồn từ OpenWrt, trên phần cứng \emph{Safegate Office Standard V2} --- và việc đối chiếu cấu hình giao diện của thiết bị với các bản ghi phiên làm việc trước đó xác nhận đây chính là thiết bị vật lý đã từng được truy cập tại \texttt{10.1.65.115} trong một tác vụ không liên quan. Địa chỉ Tailscale được nêu trong tài liệu trước đây (\texttt{100.68.250.90}) không phản hồi trong quá trình nghiên cứu này và không trùng khớp với địa chỉ Tailscale hiện đang được gán cho thiết bị (\texttt{100.93.253.31}) --- phù hợp với giả thuyết địa chỉ đã được cấp lại hoặc tài liệu đã lỗi thời theo thời gian, hơn là một thiết bị riêng biệt đang ngoại tuyến.
+
+\begin{table}[h]
+\centering
+\caption{Định danh thiết bị và cấu hình phần cứng}
+\label{tab:device}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Thuộc tính} & \textbf{Giá trị} \\
+\midrule
+Model & Safegate Office Standard V2 \\
+CPU & Intel Atom N2600 @ 1.60\,GHz (4 nhân luận lý) \\
+Bộ nhớ & 3.9\,GB tổng \\
+Lưu trữ & Root SquashFS (25.8\,MB) + overlay (445\,MB, đã dùng 11\%) trên \texttt{/dev/sda1} \\
+Hệ điều hành & SafeGate 23.05.3 (r23809-234f1a2efa), bắt nguồn từ OpenWrt, x86/64 \\
+Nhân (kernel) & Linux 5.15.150 \\
+Python runtime & CPython 3.11.7 (\texttt{/usr/bin/python3}) \\
+Engine NetFlow & \texttt{ipt\_NETFLOW} 2.5.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Sơ đồ mạng}
+\label{sec:topology}
+
+Thiết bị được đấu nối đa giao diện (multi-homed) trên năm ngữ cảnh mạng riêng biệt, tổng hợp trong Bảng~\ref{tab:interfaces}. Đáng chú ý nhất là tuyến đường tới bộ thu thập XDR/SIEM: thay vì đi qua Internet mở, dữ liệu đo từ xa đã xuất được truyền tới đích (\texttt{10.0.12.30}) thông qua một đường hầm VPN FortiGate site-to-site (giao diện \texttt{vpn-fortivpn}). Một mục trong crontab tái khẳng định tuyến host \texttt{10.0.12.30/32 via vpn-fortivpn} mỗi hai giờ, như một biện pháp phòng ngừa việc mất tuyến khi đường hầm đàm phán lại kết nối --- đã được xác nhận vẫn đang hoạt động và được giải quyết (resolve) đúng tại thời điểm viết báo cáo.
+
+\begin{table}[h]
+\centering
+\caption{Cấu hình giao diện trực tiếp (live)}
+\label{tab:interfaces}
+\begin{tabular}{@{}lllp{5.7cm}@{}}
+\toprule
+\textbf{Giao diện} & \textbf{Địa chỉ} & \textbf{Trạng thái} & \textbf{Vai trò} \\
+\midrule
+\texttt{eth0} & 10.1.65.115/24 & up & WAN; địa chỉ được dùng làm nút ``kẻ tấn công'' trong kịch bản giả lập tấn công (Mục~\ref{sec:simulation}) \\
+\texttt{eth1} & 192.168.2.2/24 & up & LAN phụ \\
+\texttt{eth2} & 192.168.1.1/24 & down\textsuperscript{*} & LAN chính; được dùng cho phiên làm việc trực tiếp trong báo cáo này \\
+\texttt{vpn-fortivpn} & 10.212.134.36 & up & Đường hầm VPN FortiGate; mang toàn bộ lưu lượng tới bộ thu thập XDR \\
+\texttt{tailscale0} & 100.93.253.31/32 & up & Lớp phủ VPN dạng mesh \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{-2mm}
+{\footnotesize \textsuperscript{*}Trạng thái liên kết được báo cáo ở mức hệ điều hành; giao diện vẫn có thể truy cập được để quản trị trong suốt phiên làm việc này.}
+
+Một đợt rà quét trinh sát chủ động do chính thiết bị thực hiện trên subnet của nó đã xác định thêm bốn máy chủ khác cùng chia sẻ dải địa chỉ \texttt{10.1.65.0/24}: một gateway mặc định có dấu vân tay (fingerprint) của Juniper (\texttt{.65}), một máy in mạng HP (\texttt{.71}), một thiết bị được quy về một nhà cung cấp viễn thông khu vực (\texttt{.72}), và một thiết bị TP-Link (\texttt{.73}). Sơ đồ này được minh họa trong Hình~\ref{fig:topology}.
+
+\begin{figure}[h]
+\centering
+\begin{lstlisting}[language={},basicstyle=\ttfamily\scriptsize,frame=single,backgroundcolor=\color{codebg}]
+ 10.1.65.0/24 (subnet WAN duoc giam sat)          duong ham vpn-fortivpn
+ .65  gateway (Juniper)                            10.212.134.36
+ .71  may in mang HP                                (dia chi phia
+ .72  thiet bi da dinh danh nha cung cap             duong ham cua
+ .73  thiet bi TP-Link                                thiet bi nay)
+ .115 --- eth0 -----------+                               |
+                          |                               | tuyen:
+              +-----------v-----------+                   | 10.0.12.30/32
+              |   Thiet bi SafeGate   |                   | (tai khang dinh
+              |   ipt_NETFLOW 2.5.1   |                   |  moi 2 gio)
+              |   eth1  192.168.2.2/24|                   v
+              |   eth2  192.168.1.1/24|          10.0.12.30 : 12055
+              |   tailscale0 .93.253.31         Bo thu thap XDR/SIEM
+              +-----------+-----------+          (nen tang Elasticsearch)
+                          | loopback UDP :2055
+              +-----------v-----------+
+              |  netflow_forwarder.py |
+              |  (duoc procd giam sat)|
+              +-----------+-----------+
+                          |  UDP CSV, da ma hoa lai
+                          +----------------------> 10.0.12.30:12055
+\end{lstlisting}
+\caption{Sơ đồ mạng đã được xác minh. Tuyến dữ liệu luồng đã xuất đi qua một đường hầm VPN thay vì Internet mở; máy chủ thu thập, một cách ngẫu nhiên, cũng đồng thời lưu trữ một thành phần cơ sở dữ liệu đồ thị (graph database) không liên quan, thuộc về một pipeline khác trong dự án này.}
+\label{fig:topology}
+\end{figure}
+
+\subsection{Môi trường phần mềm và các dịch vụ đồng thời}
+\label{sec:services}
+
+Việc kiểm tra bảng tiến trình tại thời điểm đánh giá cho thấy thiết bị đang chạy đồng thời một tập hợp dịch vụ lớn hơn đáng kể so với chỉ riêng pipeline NetFlow (Bảng~\ref{tab:services}). Bối cảnh này có ý nghĩa quan trọng đối với việc đánh giá năng lực xử lý và rủi ro: tuyến xuất NetFlow chỉ là một trong nhiều chức năng đang hoạt động đồng thời, cạnh tranh tài nguyên, trên một nền tảng Atom N2600 dạng single-board, chứ không phải một thiết bị chuyên dụng.
+
+\begin{table}[h]
+\centering
+\caption{Các dịch vụ đang chạy đồng thời được quan sát trên thiết bị}
+\label{tab:services}
+\small
+\begin{tabular}{@{}p{3.3cm}p{2.9cm}p{6.2cm}@{}}
+\toprule
+\textbf{Dịch vụ} & \textbf{Loại} & \textbf{Chức năng} \\
+\midrule
+\texttt{netifd}, \texttt{odhcpd} & Mạng lõi & Quản lý giao diện mạng; máy chủ DHCP/RA \\
+\texttt{mwan3track},\newline\texttt{mwan3rtmon} & Đa WAN & Giám sát liên kết đa WAN và chuyển tuyến dự phòng (IPv4/IPv6) \\
+\texttt{openfortivpn},\newline\texttt{pppd} & VPN & Client SSL-VPN FortiGate, thiết lập \texttt{vpn-fortivpn} \\
+\texttt{tailscaled} & VPN mesh & Tiến trình nền lớp phủ mesh Tailscale \\
+\texttt{dnsmasq} & DNS/DHCP & Trình phân giải cục bộ và dịch vụ DHCP \\
+\texttt{nlbwmon} & Giám sát & Hạch toán lưu lượng sử dụng theo từng máy chủ \\
+\texttt{collectd} & Giám sát & Thu thập chỉ số hệ thống \\
+\texttt{snmpd} & Giám sát & Agent SNMP \\
+\texttt{uhttpd} & Quản trị & Giao diện quản trị dựa trên web \\
+\texttt{dropbear} (x2) & Quản trị & Truy cập SSH (quan sát thấy hai phiên đồng thời) \\
+\texttt{endpoint\_agent\_\allowbreak native.py},\newline\texttt{start\_py\_\allowbreak discovery.sh} & Khám phá mạng & Vòng lặp khám phá máy chủ/hệ điều hành chủ động, liên tục (hệ thống con riêng biệt, không thuộc pipeline NetFlow) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{Kiến trúc tuyến xuất NetFlow}
+% ============================================================
+
+Pipeline xuất dữ liệu gồm ba giai đoạn (Hình~\ref{fig:pipeline}): thu thập luồng ở mức nhân thông qua \texttt{ipt\_NETFLOW}, một tiến trình cầu nối Python chuẩn hóa định dạng dữ liệu đã xuất thành CSV, và gửi tới bộ thu thập.
+
+\begin{figure}[h]
+\centering
+\begin{lstlisting}[language={},basicstyle=\ttfamily\scriptsize,frame=single,backgroundcolor=\color{codebg}]
+Luu luong da dinh tuyen (chuoi FORWARD / INPUT / OUTPUT)
+        |
+        v
+ipt_NETFLOW.ko   (mo-dun nhan, duoc chen qua iptables-legacy)
+        |  UDP, NetFlow v5 / v9 / IPFIX (v10)
+        v
+127.0.0.1:2055
+        |
+        v
+netflow_forwarder.py   (giai ma; ma hoa lai thanh CSV phang)
+        |  UDP CSV
+        v
+10.0.12.30:12055
+        |
+        v
+Bo thu thap XDR / SIEM   (phat hien theo luat, canh bao)
+\end{lstlisting}
+\caption{Pipeline xuất dữ liệu ba giai đoạn.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Cơ chế chèn luật (rule injection)}
+
+Tài liệu trước đây khẳng định rằng mô-đun nhân móc (hook) trực tiếp vào tầng \texttt{x\_tables} vì tệp thực thi \texttt{iptables} mặc định của máy chủ --- được biên dịch dựa trên backend \texttt{nf\_tables} --- không thể nạp được target khớp (match target) \texttt{netflow}. Việc kiểm tra trực tiếp trình tự khởi động (\texttt{/etc/rc.local}) cho thấy cơ chế thực tế trực diện hơn: script khởi động gọi trực tiếp \texttt{iptables-legacy}, một tệp thực thi song song được phân phối cùng bản dựng OpenWrt này chính để duy trì khả năng tương thích với các mô-đun match/target kiểu cũ, nhằm chèn các luật \texttt{-j NETFLOW} cần thiết vào các chuỗi \texttt{FORWARD}, \texttt{INPUT}, và \texttt{OUTPUT}.
+
+\subsection{Cấu hình mô-đun nhân trực tiếp}
+
+Bảng~\ref{tab:module-params} trình bày các tham số thời gian chạy (runtime) của mô-đun, được đọc từ \texttt{/sys/module/\allowbreak ipt\_NETFLOW/\allowbreak parameters/} tại thời điểm đánh giá.
+
+\begin{table}[h]
+\centering
+\caption{Tham số mô-đun \texttt{ipt\_NETFLOW} trực tiếp}
+\label{tab:module-params}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Tham số} & \textbf{Giá trị} \\
+\midrule
+\texttt{destination} & 127.0.0.1:2055 \\
+\texttt{protocol} & 10 (IPFIX) \\
+\texttt{active\_timeout} & 30\,giây \\
+\texttt{inactive\_timeout} & 15\,giây \\
+\texttt{refresh\_rate} / \texttt{timeout\_rate} & 20 / 30 (chu kỳ gửi lại template) \\
+\texttt{hashsize} & 502{,}708 bucket \\
+\texttt{maxflows} & 2{,}000{,}000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Một sự mâu thuẫn đã được phát hiện giữa hai cơ chế cấu hình khởi động độc lập. Script \texttt{/etc/rc.local} gán trực tiếp \texttt{active\_timeout=1} và \texttt{inactive\_timeout=10} thông qua \texttt{sysctl}, phù hợp với các dòng nhật ký (log) của nhân được ghi lại lúc khởi động; tuy nhiên, các giá trị trực tiếp được báo cáo ở trên (30\,giây / 15\,giây) lại không khớp. Điều này là do dịch vụ \texttt{/etc/init.d/ipt\_netflow} được quản lý bởi UCI, chạy sau \texttt{rc.local} khi khởi động (\texttt{START=99}) và áp dụng các giá trị mặc định riêng của nó là 30\,giây và 15\,giây, âm thầm ghi đè lên giá trị đã gán trước đó. Mặc dù cấu hình kết quả không gây hại về mặt vận hành, việc gán dư thừa và mâu thuẫn trong \texttt{rc.local} là mã chết (dead code) và nên được loại bỏ để tránh rủi ro cấu hình sai trong tương lai.
+
+% ============================================================
+\section{Lịch sử phát triển và công cụ chẩn đoán}
+\label{sec:history}
+% ============================================================
+
+Bên cạnh bộ chuyển tiếp chính thức, thư mục \texttt{/root} của thiết bị vẫn còn lưu giữ một tập hợp các script chẩn đoán đơn chức năng, ghi lại quá trình thực nghiệm mà qua đó định dạng dữ liệu xuất đã được xác định trong quá trình phát triển. Các script này không bị xóa sau khi sử dụng, và sự hiện diện của chúng, khi xem xét cùng nhau, tái dựng lại một dòng thời gian phát triển mạch lạc (Bảng~\ref{tab:devscripts}).
+
+\begin{center}
+\begin{longtable}{@{}lp{9.3cm}@{}}
+\caption{Các script chẩn đoán và thăm dò còn lưu trên thiết bị}
+\label{tab:devscripts} \\
+\toprule
+\textbf{Script} & \textbf{Mục đích} \\
+\midrule
+\endfirsthead
+\multicolumn{2}{c}{\tablename\ \thetable\ (tiếp theo)} \\
+\toprule
+\textbf{Script} & \textbf{Mục đích} \\
+\midrule
+\endhead
+\midrule \multicolumn{2}{r}{(xem tiếp trang sau)} \\
+\endfoot
+\bottomrule
+\endlastfoot
+\texttt{flow\_sniff.py} & Một trình dò tối giản, thụ động, dùng \texttt{SO\_REUSEPORT} để gắn kèm bên cạnh bộ chuyển tiếp chính thức trên cổng 2055 mà không làm gián đoạn nó, in ra trường phiên bản và một đoạn xem trước dạng hex của các gói tin đầu tiên --- dùng để xác nhận, không gây gián đoạn, phiên bản giao thức thực sự đang đến. \\
+\texttt{sflow\_listener.py} & Trình lắng nghe trên UDP/6343 (cổng sFlow chuẩn), dùng để loại trừ khả năng sFlow là một định dạng xuất thay thế hoặc đồng thời, trước khi quyết định xây dựng một bộ giải mã chuyên biệt cho NetFlow/IPFIX. \\
+\texttt{fweb\_listener.py} & Bắt gói thô trên nhiều cổng, gồm TCP/UDP 514, TCP 500, và TCP 443, nhằm điều tra xem liệu lưu lượng tích hợp FortiGate/FortiAnalyzer liên quan (syslog, IKE, HTTPS) có cũng đang đến máy chủ này hay không. \\
+\texttt{faz\_raw\_listener.py} & Phiên bản kế tiếp, tập trung hơn của script trên, bắt lưu lượng TCP/UDP thô trên cổng 514 (syslog) với bản xem trước đầy đủ dạng hex và ASCII --- phù hợp với một cuộc điều tra xem liệu việc chuyển tiếp log kiểu FortiAnalyzer có đang tồn tại song song với NetFlow hay không. \\
+\texttt{flow\_capture\_final.py} & Một công cụ bắt gói một lần, có giới hạn: lắng nghe cho đến khi quan sát được 10 bản ghi IPFIX (v10) hoặc hết 55 giây, sau đó xuất ra các template đã học được và các bản ghi đã giải mã dưới dạng JSON --- dùng để lấy một mẫu cụ thể, có thể kiểm tra được, về cấu trúc template và data-set trực tiếp. \\
+\texttt{flow\_forwarder\_debug.py} & Một biến thể có công cụ đo (instrumented), chi tiết, không dùng cho production, của bộ giải mã sau này: in ra phiên bản, số thứ tự (sequence number), và dấu thời gian xuất của mỗi gói tin, cùng với mỗi template và ba bản ghi đầu tiên của mỗi data set, ra đầu ra chuẩn. Đây về cấu trúc chính là tiền thân trực tiếp của logic lưu cache template trong bộ chuyển tiếp chính thức (Mục~\ref{sec:decoding}). \\
+\end{longtable}
+\end{center}
+
+Khi xem xét cùng nhau, các script này cho thấy định dạng dữ liệu xuất không phải là một giả định, mà đã được xác định bằng thực nghiệm: khả năng sFlow đã được kiểm tra và loại trừ, khả năng tồn tại một kênh FortiAnalyzer/syslog song song đã được kiểm tra, cấu trúc template và data-set IPFIX thực tế đã được bắt và kiểm tra trực tiếp, và một bộ giải mã gỡ lỗi chi tiết đã được lặp lại nhiều lần trước khi \texttt{netflow\_forwarder.py} --- phiên bản cuối cùng, im lặng, hướng tới production --- được viết ra. Lịch sử này được lưu giữ ở đây vì các script vẫn còn tồn tại trên hệ thống tệp trực tiếp và rất dễ bị nhầm là các tệp chết hoặc dư thừa; trên thực tế, chúng là bằng chứng gốc cho thấy triển khai hiện tại đã được kiểm chứng như thế nào.
+
+% ============================================================
+\section{Phương pháp giải mã}
+\label{sec:decoding}
+% ============================================================
+
+Khác với NetFlow v5 vốn sử dụng một bố cục bản ghi cố định 48 byte, NetFlow v9 và IPFIX là các giao thức dựa trên template (template-driven): bên xuất dữ liệu (exporter) truyền một \emph{Template Set} mô tả thành phần trường dữ liệu của một bản ghi (dưới dạng một danh sách có thứ tự gồm định danh và độ dài của các Information Element) trước khi truyền các \emph{Data Set} tuân theo template đó. Bộ chuyển tiếp tùy biến (\texttt{netflow\_forwarder.py}) đã được mở rộng trong quá trình làm việc trước đây của dự án để hỗ trợ giải mã dựa trên template này, bên cạnh khả năng chỉ hỗ trợ NetFlow v5 ban đầu. Mục này ghi lại logic giải mã đó ở mức mã nguồn, đã được xác minh dựa trên bản sao trực tiếp của tệp đang chạy trên thiết bị.
+
+\subsection{Phân giải Information Element}
+
+Định danh Information Element (IE) là các mã trường dạng số được chia sẻ giữa NetFlow v9 (mã từ 1 đến 127) và registry Information Element của IANA IPFIX. Listing~\ref{lst:ienames} trình bày tập con các định danh được bộ chuyển tiếp phân giải; bất kỳ định danh nào không có trong bảng này vẫn được giải mã đúng --- độ dài byte của nó được xác định từ template, không phải từ bảng tra cứu này --- nhưng sẽ được hiển thị dưới một nhãn chung \texttt{field\_\{id\}} thay vì một tên có ý nghĩa ngữ nghĩa.
+
+\begin{lstlisting}[caption={Bảng phân giải tên Information Element.},label={lst:ienames}]
+IE_NAMES = {
+    1: "bytes", 2: "packets", 4: "protocol", 5: "tos", 6: "tcp_flags",
+    7: "src_port", 8: "src_ip", 9: "src_mask", 10: "input_if",
+    11: "dst_port", 12: "dst_ip", 13: "dst_mask", 14: "output_if",
+    15: "next_hop", 16: "src_as", 17: "dst_as",
+    21: "last_switched", 22: "first_switched",
+    27: "src_ipv6", 28: "dst_ipv6", 29: "src_ipv6_mask", 30: "dst_ipv6_mask",
+    32: "icmp_type", 61: "direction",
+    150: "flow_start_sec", 151: "flow_end_sec",
+    152: "flow_start_ms", 153: "flow_end_ms",
+}
+\end{lstlisting}
+
+\subsection{Tiếp nhận template}
+
+Vì hai bên xuất dữ liệu khác nhau (hoặc hai template từ cùng một bên xuất dữ liệu) có thể độc lập gán cùng một định danh template dạng số cho các bố cục trường khác nhau, các template được lưu vào bộ nhớ đệm (cache) với khóa là bộ đôi \((\text{exporter\_ip}, \text{template\_id})\) (Listing~\ref{lst:template}). Đây là một quyết định thiết kế nhằm đảm bảo tính đúng đắn cần thiết, không phải một biện pháp dự phòng thừa: nếu chỉ dùng định danh template làm khóa, hệ thống sẽ cho phép giải mã chéo các bố cục bản ghi không liên quan tới nhau trên bất kỳ đoạn mạng nào quan sát thấy nhiều hơn một bên xuất luồng.
+
+\begin{lstlisting}[caption={Phân tích cú pháp và lưu cache Template Set.},label={lst:template}]
+templates = {}  # (exporter_ip, template_id) -> [(ie_id, field_len, enterprise), ...]
+
+def parse_template_set(exporter, data, offset, set_end):
+    while offset + 4 <= set_end:
+        template_id, field_count = struct.unpack('!HH', data[offset:offset + 4])
+        offset += 4
+        fields = []
+        for _ in range(field_count):
+            if offset + 4 > set_end:
+                break
+            ie_id, flen = struct.unpack('!HH', data[offset:offset + 4])
+            offset += 4
+            enterprise = None
+            if ie_id & 0x8000:                # bit cao nhat: IE rieng cua nha cung cap
+                ie_id &= 0x7FFF
+                if offset + 4 > set_end:
+                    break
+                (enterprise,) = struct.unpack('!I', data[offset:offset + 4])
+                offset += 4
+            fields.append((ie_id, flen, enterprise))
+        templates[(exporter, template_id)] = fields
+\end{lstlisting}
+
+\subsection{Giải mã bản ghi dữ liệu}
+
+Việc giải mã Data Set (Listing~\ref{lst:dataset}) chỉ được tiến hành khi template tương ứng đã được quan sát thấy trước đó; các bản ghi đến trước khi template của chúng được biết đến sẽ bị loại bỏ có chủ đích thay vì bị giải mã sai. Đây là một đặc tính vốn có của giao thức chứ không phải một khiếm khuyết trong triển khai: mọi bộ thu thập NetFlow v9/IPFIX tuân thủ chuẩn đều phải chấp nhận một khoảng thời gian ban đầu, bị giới hạn bởi chu kỳ làm mới template đã cấu hình của bên xuất dữ liệu (Bảng~\ref{tab:module-params}), trong khoảng thời gian đó các bản ghi đầu tiên từ một bên xuất dữ liệu mới quan sát được sẽ không sử dụng được.
+
+\begin{lstlisting}[caption={Giải mã Data Set dựa trên một template đã học trước đó.},label={lst:dataset}]
+def parse_data_set(exporter, template_id, data, offset, set_end,
+                    timestamp, sys_uptime, rows):
+    fields = templates.get((exporter, template_id))
+    if not fields:
+        return  # chua quan sat duoc template cho exporter nay
+    if any(flen == 0xFFFF for _, flen, _ in fields):
+        return  # truong do dai bien doi khong duoc exporter nay tao ra
+    record_len = sum(flen for _, flen, _ in fields)
+    if record_len == 0:
+        return
+    pos = offset
+    while pos + record_len <= set_end:
+        rec = {}
+        for ie_id, flen, enterprise in fields:
+            raw = data[pos:pos + flen]
+            pos += flen
+            name = (IE_NAMES.get(ie_id, f"field_{ie_id}")
+                    if enterprise is None else f"ent{enterprise}_field_{ie_id}")
+            rec[name] = decode_field_value(ie_id, raw)
+        rows.append((timestamp, sys_uptime, rec))
+\end{lstlisting}
+
+\subsection{Giải mã giá trị ở mức trường dữ liệu}
+
+Listing~\ref{lst:decodefield} trình bày logic phân luồng xử lý được áp dụng cho từng trường dữ liệu thô, sau khi vùng byte của nó đã được xác định bởi Listing~\ref{lst:dataset}. Các trường địa chỉ IPv4 được nhận diện qua định danh Information Element và chuyển đổi qua giải mã dạng dotted-quad; các trường địa chỉ IPv6 dùng định dạng trình bày chuẩn; mọi trường số nguyên độ dài cố định còn lại rơi vào nhánh giải mã số nguyên không dấu theo big-endian; và bất kỳ độ dài trường còn lại nào cũng được bảo toàn không mất mát dưới dạng chuỗi hex thay vì bị loại bỏ.
+
+\begin{lstlisting}[caption={Giải mã giá trị ở mức trường dữ liệu.},label={lst:decodefield}]
+def decode_field_value(ie_id, raw):
+    length = len(raw)
+    if ie_id in (8, 12, 15) and length == 4:
+        return int_to_ip(struct.unpack('!I', raw)[0])
+    if ie_id in (27, 28) and length == 16:
+        return socket.inet_ntop(socket.AF_INET6, raw)
+    if length in (1, 2, 4, 8):
+        return int.from_bytes(raw, 'big')
+    return raw.hex()
+\end{lstlisting}
+
+\subsection{Tuyến giải mã NetFlow v5}
+
+Bộ chuyển tiếp vẫn giữ lại tuyến giải mã NetFlow v5 ban đầu, có cấu trúc đơn giản hơn (Listing~\ref{lst:v5}), dành cho các bên xuất dữ liệu chưa được cấu hình lại sang v9/IPFIX. Vì v5 sử dụng một bố cục bản ghi cố định duy nhất 48 byte, không cần đàm phán template, tuyến này không cần trạng thái lưu cache và giải mã mọi bản ghi một cách vô điều kiện ngay sau khi phần header 24 byte đã được đọc.
+
+\begin{lstlisting}[caption={Tuyến giải mã NetFlow v5 (bản ghi bố cục cố định).},label={lst:v5}]
+def parse_v5(data, sock_out):
+    if len(data) < 24:
+        return
+    header = struct.unpack('!HHIIIIBBH', data[:24])
+    count, sys_uptime, unix_secs = header[1], header[2], header[3]
+    timestamp = datetime.datetime.fromtimestamp(unix_secs).strftime('%Y-%m-%d %H:%M:%S')
+    offset = 24
+    for _ in range(count):
+        if offset + 48 > len(data):
+            break
+        record = struct.unpack('!IIIHHIIIIHHBBBBHHBBH', data[offset:offset + 48])
+        csv_line = ",".join(str(x) for x in [
+            timestamp, sys_uptime,
+            int_to_ip(record[0]), int_to_ip(record[1]), int_to_ip(record[2]),
+            record[3], record[4], record[5], record[6], record[7], record[8],
+            record[9], record[10], record[12], record[13], record[14],
+            record[15], record[16], record[17], record[18],
+        ])
+        sock_out.sendto(csv_line.encode('utf-8'), (DEST_IP, DEST_PORT))
+        offset += 48
+\end{lstlisting}
+
+\subsection{Điều phối ở mức cao nhất}
+
+Listing~\ref{lst:main} trình bày vòng lặp chính của tiến trình, sở hữu socket đầu vào và điều phối mỗi datagram nhận được tới tuyến giải mã phù hợp bằng cách kiểm tra trường phiên bản hai byte chung cho cả ba biến thể giao thức. Đây cũng là ranh giới xử lý lỗi duy nhất của tiến trình: bất kỳ ngoại lệ (exception) nào phát sinh trong khi giải mã một gói tin đơn lẻ đều được bắt lại, ghi log, và vòng lặp tiếp tục --- một gói tin dị dạng hoặc không mong đợi sẽ bị bỏ qua có ghi log thay vì làm dừng dịch vụ.
+
+\begin{lstlisting}[caption={Vòng lặp nhận dữ liệu ở mức cao nhất và điều phối giao thức.},label={lst:main}]
+def main():
+    sock_in = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock_in.bind((LISTEN_IP, LISTEN_PORT))
+    except Exception as e:
+        print(f"Error binding to {LISTEN_PORT}: {e}")
+        sys.exit(1)
+
+    sock_out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    print(f"Forwarding NetFlow v5/v9/IPFIX from {LISTEN_IP}:{LISTEN_PORT} -> {DEST_IP}:{DEST_PORT}")
+
+    while True:
+        try:
+            data, addr = sock_in.recvfrom(8192)
+            if len(data) < 2:
+                continue
+            version = struct.unpack('!H', data[:2])[0]
+            if version == 5:
+                parse_v5(data, sock_out)
+            elif version in (9, 10):
+                parse_v9_or_ipfix(version, data, addr[0], sock_out)
+        except Exception as e:
+            print(f"Error: {e}")
+\end{lstlisting}
+
+Từ điển (dictionary) kết quả cho mỗi bản ghi từ tuyến v9/IPFIX được ánh xạ vào một lược đồ CSV cố định 18 cột (\texttt{src\_ip}, \texttt{dst\_ip}, \texttt{next\_hop}, \texttt{input\_if}, \texttt{output\_if}, \texttt{packets}, \texttt{bytes}, \texttt{first\_switched}, \texttt{last\_switched}, \texttt{src\_port}, \texttt{dst\_port}, \texttt{tcp\_flags}, \texttt{protocol}, \texttt{tos}, \texttt{src\_as}, \texttt{dst\_as}, \texttt{src\_mask}, \texttt{dst\_mask}), có thứ tự cột giống hệt với tuyến v5 trong Listing~\ref{lst:v5}, đảm bảo bộ thu thập phía sau không cần thay đổi gì để tiếp nhận nhánh mã v9/IPFIX.
+
+% ============================================================
+\section{Đánh giá vận hành trực tiếp}
+\label{sec:assessment}
+% ============================================================
+
+\subsection{Phương pháp}
+
+Đánh giá trực tiếp được thực hiện thông qua truy cập SSH đã xác thực vào thiết bị, sử dụng kết hợp các phương pháp: (i) thống kê được nhân công bố tại \texttt{/proc/net/stat/ipt\_netflow}; (ii) tham số mô-đun sysfs; (iii) kiểm tra bảng tiến trình (\texttt{ps}); (iv) kiểm tra nhật ký hệ thống (\texttt{logread}); và (v) truy vấn trực tiếp cấu hình thời điểm khởi động (\texttt{/etc/rc.local}, trạng thái cấu hình UCI). Sự kết hợp này được lựa chọn đặc biệt nhằm phân biệt hành vi \emph{đã được cấu hình} với hành vi \emph{thực tế đang chạy} --- một sự phân biệt đã chứng tỏ có ý nghĩa quyết định đối với phát hiện trọng tâm của đợt đánh giá này.
+
+\subsection{Tải xuất dữ liệu quan sát được}
+
+Tại thời điểm đánh giá, mô-đun nhân báo cáo lưu lượng xuất đang hoạt động ở mức xấp xỉ \(2.52\times10^{6}\) bit/giây và \(834\) gói/giây (Bảng~\ref{tab:live-stats}), cho thấy thiết bị đang chịu tải mang tính đại diện cho môi trường sản xuất (production) chứ không phải trạng thái nhàn rỗi.
+
+\begin{table}[h]
+\centering
+\caption{Ảnh chụp thống kê trực tiếp \texttt{ipt\_NETFLOW}}
+\label{tab:live-stats}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Chỉ số} & \textbf{Giá trị} \\
+\midrule
+Luồng đang hoạt động & 897 (đỉnh 49{,}044, cách đây 12\,phút) \\
+Tốc độ tức thời & 2{,}518{,}592\,bps; 834\,pps \\
+Trung bình 1 phút & 1{,}468{,}088\,bps; 246\,pps \\
+Tổng đã xuất & 3{,}464 gói, 4\,MB, 89{,}721 luồng \\
+Lỗi socket xuất & \texttt{cberr} = 3{,}463 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Xác định lỗi}
+\label{sec:fault}
+
+Bộ đếm lỗi socket xuất \texttt{cberr} (``connect-back error,'' được tăng lên khi socket UDP xuất dữ liệu của nhân nhận được phản hồi ICMP port-unreachable) được phát hiện có giá trị bằng đúng tổng số gói tin đã xuất. Sự tương ứng một-đối-một này mang tính chẩn đoán: nó cho thấy \emph{mọi} gói tin đã xuất đều bị từ chối tại đích đến, tức là \texttt{127.0.0.1:2055} không có bất kỳ tiến trình nào đang lắng nghe. Việc kiểm tra bảng tiến trình xác nhận trực tiếp điều này --- không có tiến trình nào khớp với \texttt{netflow\_forwarder.py} đang tồn tại, mặc dù \texttt{/etc/rc.local} khai báo rằng tiến trình này phải được khởi chạy vô điều kiện khi khởi động.
+
+Phân tích nguyên nhân gốc rễ quy về chính cơ chế khởi chạy: \texttt{rc.local} khởi động bộ chuyển tiếp như một tác vụ nền không được giám sát (\texttt{python3 netflow\_forwarder.py \&}) không có cơ chế giám sát tiến trình, không có hành vi khởi động lại khi gặp sự cố (crash-restart), và --- đáng chú ý là, userland tối giản của nền tảng này thiếu cả \texttt{nohup} lẫn \texttt{setsid} --- không đảm bảo việc tách khỏi phiên cha (parent session) trong mọi điều kiện. Do đó, tiến trình này là một điểm lỗi duy nhất (single point of failure) không có khả năng tự phục hồi: bất kỳ sự thoát tiến trình nào, vì bất kỳ lý do gì, đều dẫn đến mất hoàn toàn và vô thời hạn dữ liệu đo từ xa đã xuất ở tầng ứng dụng một cách âm thầm, trong khi cơ chế xuất dữ liệu ở tầng nhân vẫn tiếp tục báo cáo hoạt động bình thường.
+
+\subsection{Khắc phục}
+
+Bộ chuyển tiếp đã được chuyển từ một tiến trình nền không được giám sát sang một dịch vụ được quản lý bởi \texttt{procd} (Listing~\ref{lst:initscript}) --- trình giám sát tiến trình gốc của OpenWrt --- với tính năng tự khởi động lại (respawn) được bật. Lệnh khởi chạy không được giám sát tương ứng đã được gỡ bỏ khỏi \texttt{/etc/rc.local} nhằm loại bỏ khả năng xuất hiện một tiến trình thứ hai gây xung đột cổng (port) ở những lần khởi động sau.
+
+\begin{lstlisting}[language=bash,caption={Định nghĩa dịch vụ có giám sát (\texttt{/etc/init.d/netflow\_forwarder}).},label={lst:initscript}]
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/python3 /root/netflow_forwarder.py
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+\end{lstlisting}
+
+Việc kiểm chứng sau khắc phục xác nhận: (i) dịch vụ báo cáo \texttt{running: true} theo \texttt{ubus service list}; (ii) bộ đếm \texttt{cberr}, được quan sát trong khoảng thời gian năm giây sau khắc phục, giữ nguyên không đổi, xác nhận bộ chuyển tiếp hiện đã tiêu thụ (consume) thành công các gói tin đã xuất thay vì để chúng không được xử lý ở tầng socket; (iii) không có đầu ra lỗi nào được ghi lại trong nhật ký hệ thống sau khi khởi động lại.
+
+% ============================================================
+\section{Phương pháp giả lập tấn công}
+\label{sec:simulation}
+% ============================================================
+
+Công việc trước đây của dự án đã định nghĩa một kịch bản giả lập tấn công nhằm kiểm chứng bộ luật phát hiện của SIEM phía sau, sử dụng chính tuyến xuất dữ liệu trực tiếp của thiết bị này làm nguồn dữ liệu đo từ xa, thay vì dữ liệu thử nghiệm tổng hợp (synthetic). Bảng~\ref{tab:simulation} tổng hợp bốn pha tấn công được giả lập và các dấu hiệu (signature) quan sát được qua NetFlow tương ứng.
+
+\begin{table}[h]
+\centering
+\caption{Các pha giả lập tấn công và luật phát hiện mục tiêu}
+\label{tab:simulation}
+\small
+\begin{tabular}{@{}p{2.0cm}p{2.9cm}p{4.9cm}p{2.4cm}@{}}
+\toprule
+\textbf{Pha} & \textbf{Kỹ thuật} & \textbf{Dấu hiệu NetFlow} & \textbf{Cảnh báo mục tiêu} \\
+\midrule
+1. Trinh sát & Quét cổng TCP SYN; quét subnet & $>$30 cổng đích khác nhau trong 5\,giây; $>$15 IP đích khác nhau trong 10\,giây từ một nguồn & \texttt{PORT\_SCAN},\newline\texttt{IP\_SWEEP} \\
+2. Di chuyển ngang & Dò mật khẩu SSH & $>$10 luồng/phút tới cổng 22, mỗi luồng $<$500 byte & \texttt{SSH\_BRUTEFORCE} \\
+3. Từ chối dịch vụ & Bão gói UDP 30{,}000 gói & Protocol = 17; $>$5{,}000 gói/giây & \texttt{UDP\_FLOOD} \\
+4. C2 / trích xuất dữ liệu & Kết nối tới cổng \{4444, 9001, 6667\}; tải lên 50\,MB & Cổng đích thuộc tập C2 đã biết; truyền ra ngoài $>$20\,MB & \texttt{SUSPICIOUS\_\allowbreak C2\_PORT},\newline\texttt{DATA\_\allowbreak EXFILTRATION} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Một điểm chưa nhất quán trong đặc tả của kịch bản này được ghi nhận để đầy đủ: địa chỉ ``kẻ tấn công'' được chỉ định (\texttt{10.1.65.115}) chính là giao diện WAN của thiết bị này, trong khi bộ công cụ tấn công được quy định (\texttt{nmap}, \texttt{hydra}, \texttt{hping3}, cài đặt qua \texttt{apt-get}) nhắm tới một bản phân phối Linux thuộc họ Debian, không tương thích với userland OpenWrt/BusyBox thực tế của thiết bị này. Điều này gợi ý rằng kịch bản, như đã được viết, giả định có một máy tấn công riêng biệt tạm thời hiện diện trên cùng subnet, chứ không phải việc thực thi ngay trên chính gateway; điều này cần được xác nhận trước khi thực hiện lại kịch bản này trong tương lai.
+
+% ============================================================
+\section{Thảo luận và hạn chế}
+% ============================================================
+
+Nghiên cứu này chỉ dựa trên các lệnh chẩn đoán trực tiếp, không xâm lấn, và một hành động khắc phục có giám sát (Mục~\ref{sec:fault}); không có việc sinh lưu lượng, bắt gói tin, hay thay đổi bộ luật khớp luồng nào được thực hiện. Do đó, mặc dù bộ chuyển tiếp đã được xác minh là tiêu thụ đúng các gói tin do nhân xuất ra sau khi khắc phục, tính đúng đắn của việc truyền dữ liệu đầu-cuối tới bộ thu thập XDR/SIEM nhận dữ liệu (\texttt{10.0.12.30:12055}) không thể được xác minh độc lập, vì nghiên cứu này không có quyền truy cập vào bộ thu thập đó. Đây được xác định là hạng mục còn để ngỏ quan trọng nhất phát sinh từ công việc này.
+
+Một hạn chế thứ hai liên quan đến sự không nhất quán trong cấu hình khởi động đã nêu ở Mục~2.4: mặc dù không gây hại trên thực nghiệm với các giá trị cấu hình hiện tại, bất kỳ thay đổi nào trong tương lai đối với script khởi tạo được quản lý bởi UCI hoặc \texttt{rc.local} mà không nhận thức được sự tồn tại của cơ chế còn lại đều có nguy cơ tái tạo lại các giá trị timeout không mong muốn.
+
+Một quan sát thứ ba, nằm ngoài phạm vi bản thân pipeline NetFlow, là thiết bị này đồng thời thực hiện chuyển đổi dự phòng đa WAN, kết cuối VPN, mạng dạng mesh, hạch toán băng thông, SNMP, quản trị web, và khám phá mạng chủ động liên tục (Bảng~\ref{tab:services}) trên một nền tảng lớp Atom lõi kép duy nhất. Không có dịch vụ nào trong số này được quan sát thấy thiếu tài nguyên tại thời điểm đánh giá, nhưng sự cố lỗi âm thầm trước đây của bộ chuyển tiếp NetFlow cho thấy mô hình tiến trình của nền tảng này không cung cấp bất kỳ đảm bảo cách ly nào giữa các vai trò đó; một đợt củng cố trong tương lai nên cân nhắc liệu cơ chế giám sát tiến trình, hiện chỉ áp dụng cho riêng bộ chuyển tiếp, có nên được mở rộng đồng đều sang các script nền không được giám sát khác của thiết bị hay không.
+
+% ============================================================
+\section{Kết luận}
+% ============================================================
+
+Báo cáo này đã trình bày một ghi nhận đã được xác minh và dựa trên mã nguồn về một pipeline xuất NetFlow/IPFIX vốn --- trước đợt đánh giá này --- đã không hoạt động ở tầng ứng dụng một cách âm thầm, mặc dù hoạt động ở tầng nhân có vẻ như vẫn bình thường --- một dạng lỗi mà việc giám sát tình trạng (health monitoring) chung chung, chỉ giới hạn ở các chỉ số tầng nhân hoặc tầng giao diện, sẽ không thể phát hiện được, vì các bộ đếm bắt lưu lượng, hạch toán luồng, và số lần thử xuất dữ liệu vẫn tiếp tục tăng bình thường trong suốt thời gian gián đoạn. Tín hiệu chẩn đoán mang tính phân biệt chính là sự tương ứng giữa số gói tin đã xuất và số lỗi kết nối ở tầng socket, minh họa cho nguyên tắc tổng quát rằng các pipeline dữ liệu đo từ xa đầu-cuối cần được kiểm chứng tại giai đoạn tiêu thụ cuối cùng của chúng, chứ không chỉ tại điểm khởi nguồn. Biện pháp khắc phục đã áp dụng khôi phục việc truyền dữ liệu đo từ xa, đồng thời củng cố thêm khả năng chống tái diễn của pipeline thông qua cơ chế giám sát tiến trình --- một đặc tính mà thiết kế ban đầu hoàn toàn không có. Các script chẩn đoán còn lưu lại trên thiết bị (Mục~\ref{sec:history}) cũng cho thấy bộ giải mã hiện tại đã đạt được bằng con đường thực nghiệm --- thông qua việc bắt và kiểm tra trực tiếp định dạng dữ liệu của bên xuất --- chứ không phải chỉ dựa trên giả định từ tài liệu giao thức.
+
+\end{document}

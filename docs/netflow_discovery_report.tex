@@ -1,0 +1,1005 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\geometry{a4paper, margin=1in}
+\usepackage[table]{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{caption}
+\usepackage{footnote}
+
+\definecolor{crit}{HTML}{8C2A20}
+\definecolor{warncol}{HTML}{92600E}
+\definecolor{infocol}{HTML}{1E4E8C}
+\definecolor{okcol}{HTML}{0E6E58}
+\definecolor{codebg}{HTML}{F3F4F1}
+\definecolor{headerbg}{HTML}{E7ECE8}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=infocol,
+    filecolor=okcol,
+    urlcolor=infocol,
+    pdftitle={NetFlow Export and Network Discovery Systems -- Engineering Report},
+    pdfauthor={Sgate Platform Engineering}
+}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=2,
+    frame=single,
+    rulecolor=\color{black!25},
+    framerule=0.3pt,
+    xleftmargin=2pt,
+    xrightmargin=2pt
+}
+
+\newcommand{\critsev}{\textcolor{crit}{\textbf{CRITICAL}}}
+\newcommand{\warnsev}{\textcolor{warncol}{\textbf{WARNING}}}
+\newcommand{\infosev}{\textcolor{infocol}{\textbf{INFO}}}
+\newcommand{\oksev}{\textcolor{okcol}{\textbf{OK}}}
+
+\newenvironment{noteblock}[1]{%
+  \par\bigskip\noindent\textcolor{infocol}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{infocol}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{infocol}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\newenvironment{warnblock}[1]{%
+  \par\bigskip\noindent\textcolor{warncol}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{warncol}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{warncol}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\newenvironment{critblock}[1]{%
+  \par\bigskip\noindent\textcolor{crit}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{crit}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{crit}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\title{\textbf{NetFlow Export \& Network Discovery Systems}\\[4pt]
+\Large Engineering Report -- Sgate OpenWrt Platform}
+\author{Compiled from workspace artifacts, live device telemetry,\\ and Antigravity session \texttt{38d73099-79f6-4e61-8bf3-326f0f4a4017}}
+\date{Report date: 2026-08-10 \quad|\quad Last field data: 2026-08-06}
+
+\begin{document}
+
+\maketitle
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Field} & \textbf{Value} \\
+\midrule
+Platform & Sgate -- OpenWrt 23.05, kernel 5.15.150 \\
+Reach & LAN \texttt{10.1.65.115} \quad Tailscale overlay \texttt{100.68.250.90} \\
+NetFlow scope & Sgate's own routed traffic, exported to \texttt{10.0.12.30:12055} \\
+Discovery scope A & \texttt{10.1.65.0/24} -- Sgate's own LAN (live collector state) \\
+Discovery scope B & \texttt{192.168.88.0/24} -- VPN-reached segment (Nmap deep scan) \\
+Status & Active -- 1 open drift risk (Part I, \S7--\S8) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\tableofcontents
+\newpage
+
+%==================================================================
+\part*{Part I --- The NetFlow System}
+\addcontentsline{toc}{part}{Part I --- The NetFlow System}
+%==================================================================
+
+A kernel-resident flow exporter (\texttt{ipt\_NETFLOW} 2.5.1) instrumented on the Sgate firewall,
+relayed off-box to a collector, and exposed locally through a purpose-built LuCI dashboard.
+This part documents the build, the live configuration, the runtime health of the exporter, and
+a root-cause analysis of the export outage investigated on 2026-08-06 -- including a drift
+finding that was not visible in the earlier summary version of this report.
+
+\section{Pipeline}
+
+Three independent consumers read from the same kernel export:
+
+\begin{lstlisting}[caption={NetFlow export path}]
+[ipt_NETFLOW.ko]  --(x_tables hook, all routed traffic)-->
+      |
+      v
+[127.0.0.1:2055]  (local UDP socket, NetFlow PDU)
+      |
+      +--> [netflow_forwarder.py]  --(re-encoded CSV)--> [10.0.12.30:12055 collector]
+      |
+      +--> [/proc/net/stat/ipt_netflow_flows]  --> [ipt_netflow.lua] --> [realtime.htm]
+\end{lstlisting}
+
+The kernel module exports to its own loopback; \texttt{netflow\_forwarder.py} re-sends every
+field on to an external collector, while the LuCI controller reads the \texttt{/proc} flow table
+directly for the on-box dashboard. These two consumers have different, independently-maintained
+expectations about the data they receive -- the root cause in \S7 lives exactly at that seam.
+
+\section{Build \& packaging}
+
+\subsection{Upstream provenance}
+
+The package descends from \url{https://github.com/aabc/ipt-netflow}. Upstream's own
+\texttt{openwrt/} build instructions (retained in \texttt{package/network/ipt-netflow/Readme.md})
+describe a manual OpenWrt buildroot integration:
+
+\begin{lstlisting}[language=bash, caption={Upstream build recipe (unmodified)}]
+git clone https://github.com/openwrt/openwrt.git openwrt-trunk
+git clone https://github.com/aabc/ipt-netflow.git
+cd openwrt-trunk
+./scripts/feeds update -a
+ln -s ~/ipt-netflow/openwrt/ package/network/ipt-netflow
+make menuconfig   # Network/Netflow -> select both targets
+make              # ~5 hours on ar71xx-class hardware
+\end{lstlisting}
+
+That upstream note is written for Chaos Calmer / Designated Driver on Atheros AR7xx/AR9xx --
+the workspace has since re-targeted the same source at OpenWrt 23.05 / kernel 5.15, which is
+where the three local patches (\S2.3) become necessary.
+
+\subsection{Local configure flags}
+
+\texttt{package/network/ipt-netflow/Makefile} enables a feature set the upstream template
+leaves off by default:
+
+\begin{lstlisting}[language=bash, caption={Local CONFIGURE\_ARGS}]
+CONFIGURE_ARGS += \
+    --enable-natevents \
+    --enable-macaddress \
+    --enable-vlan \
+    --enable-direction \
+    --enable-aggregation \
+    --enable-promisc \
+    --promisc-mpls \
+    --enable-sampler=hash \
+    --disable-snmp-agent \
+    --disable-dkms
+\end{lstlisting}
+
+Note that \S3.2 shows \texttt{promisc} and \texttt{natevents} both reporting \texttt{0} (disabled)
+at runtime despite being compiled in -- the build enables the \emph{capability}, the running
+configuration chooses not to exercise it. That gap is worth remembering when reasoning about
+this deployment: features present in the binary are not necessarily features active on the wire.
+
+\subsection{Kernel-compatibility patches}
+
+\begin{center}
+\begin{tabular}{@{}p{3.6cm}p{4.0cm}p{6.5cm}@{}}
+\toprule
+\textbf{Patch} & \textbf{Target} & \textbf{Fix} \\
+\midrule
+\texttt{002-fix-murmur.patch} & hash implementation & murmur-hash build compatibility under the 23.05 toolchain \\
+\texttt{003-fix-ipt-netflow.patch} & \texttt{ipt\_NETFLOW.c:1936} & symbol visibility -- see diff below \\
+\texttt{999-fix-compile.patch} & build tree headers & general kernel 5.15 header/compile compatibility \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[caption={003-fix-ipt-netflow.patch}]
+--- a/ipt_NETFLOW.c
++++ b/ipt_NETFLOW.c
+@@ -1936,7 +1936,7 @@
+-static void sk_error_report(struct sock *sk)
++void sk_error_report(struct sock *sk)
+\end{lstlisting}
+
+Kernel 5.15 changed the expected linkage of \texttt{sk\_error\_report} on the socket-error
+callback; leaving the symbol \texttt{static} produces a link failure against the new kernel
+headers. Widening the visibility is the entire fix.
+
+\subsection{Upstream vs.\ local workspace}
+
+\begin{center}
+\begin{tabular}{@{}p{3.4cm}p{5.0cm}p{5.5cm}@{}}
+\toprule
+\textbf{Component} & \textbf{Upstream (\texttt{aabc/ipt-netflow})} & \textbf{Local workspace} \\
+\midrule
+Build location & \texttt{openwrt/Makefile} & \texttt{package/network/ipt-netflow/Makefile}, wired directly into the SDK package tree \\
+Configure flags & base template only & NAT-event, MAC/VLAN export, promisc, hash sampling all enabled at compile time \\
+Kernel patches & none in base \texttt{openwrt/} folder & three patches (\S2.3) for kernel 5.15+ \\
+Init script & basic module load & custom \texttt{ipt\_netflow.init}: sysctl tuning + automatic FORWARD/INPUT/OUTPUT rule re-injection \\
+Web interface & not shipped & full LuCI stack: \texttt{ipt\_netflow.lua}, \texttt{realtime.htm}, \texttt{ipt\_netflow\_acl.json} \\
+Procfs consumer & standard \texttt{/proc/net/stat/ipt\_netflow} & also reads \texttt{ipt\_netflow\_flows} for per-flow detail in the dashboard \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Package vs.\ live deployment}
+
+\begin{center}
+\begin{tabular}{@{}p{3.2cm}p{5.3cm}p{5.3cm}@{}}
+\toprule
+\textbf{Dimension} & \textbf{Package expectation} & \textbf{Live Sgate reality} \\
+\midrule
+Module version & v2.5.1 (tagged release) & \texttt{ipt\_NETFLOW 2.5.1} on kernel 5.15.150 -- identical \\
+Firewall backend & legacy \texttt{iptables} extension (\texttt{libipt\_NETFLOW.so}) & \texttt{nf\_tables} (OpenWrt 22.03+ default) \\
+Rule injection & \texttt{iptables -j NETFLOW} & \texttt{iptables -m netflow} fails outright (\texttt{Couldn't load match `netflow'}); module hooks \texttt{x\_tables} directly regardless \\
+Configuration surface & CLI iptables flags & \texttt{/sys/module/ipt\_NETFLOW/parameters/} sysfs tree \\
+Export target & user-configured & \texttt{127.0.0.1:2055} (loopback, relayed onward -- \S1) \\
+Protocol & configurable 5/9/10 & \emph{intended} 5, \emph{actual default} 9 -- root cause of \S7 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Full configuration reference}
+
+\subsection{Compile-time build arguments}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}p{6.8cm}p{2.2cm}@{}}
+\toprule
+\textbf{Flag} & \textbf{Effect} & \textbf{Local default} \\
+\midrule
+\texttt{--kdir=<path>} & kernel headers directory & required \\
+\texttt{--enable-natevents} & NAT translation (IPv4 NAT event) logging & \textbf{on} \\
+\texttt{--enable-macaddress} & export L2 source/destination MAC (v9/IPFIX) & \textbf{on} \\
+\texttt{--enable-vlan} & export 802.1Q VLAN ID (v9/IPFIX) & \textbf{on} \\
+\texttt{--enable-direction} & export \texttt{flowDirection} (ingress=0/egress=1) & \textbf{on} \\
+\texttt{--enable-aggregation} & flow aggregation rules & \textbf{on} \\
+\texttt{--enable-promisc} & promiscuous capture hack & \textbf{on} (compiled; disabled at runtime) \\
+\texttt{--promisc-mpls} & MPLS decapsulation in promisc mode & \textbf{on} \\
+\texttt{--enable-sampler=hash\textbar deterministic} & flow sampling algorithm & \textbf{hash} \\
+\texttt{--enable-snmp-rules} & SNMP ifIndex conversion & off \\
+\texttt{--enable-physdev} & bridge physical-device reporting & off \\
+\texttt{--disable-snmp-agent} & Net-SNMP agent integration & \textbf{disabled} \\
+\texttt{--disable-dkms} & DKMS dynamic module install support & \textbf{disabled} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Runtime sysctl / sysfs parameters}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{2.6cm}p{3.0cm}p{2.4cm}p{4.9cm}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Sysctl alias} & \textbf{Live value} & \textbf{Description} \\
+\midrule
+\texttt{destination} & \texttt{net.netflow.destination} & \texttt{127.0.0.1:2055} & collector IP:port \\
+\texttt{protocol} & \texttt{net.netflow.protocol} & \texttt{5} (post-fix) & export version -- 5, 9, or 10 (IPFIX) \\
+\texttt{active\_timeout} & \texttt{net.netflow.active\_timeout} & 1800 s & flush cadence for long-lived flows \\
+\texttt{inactive\_timeout} & \texttt{net.netflow.inactive\_timeout} & 15 s & idle-flow expiry \\
+\texttt{engine\_id} & \texttt{net.netflow.engine\_id} & 0--255 & NetFlow source engine ID field \\
+\texttt{refresh\_rate} & \texttt{net.netflow.refresh\_rate} & -- & v9/IPFIX template refresh (packet count) \\
+\texttt{timeout\_rate} & \texttt{net.netflow.timeout\_rate} & -- & v9/IPFIX template refresh (seconds) \\
+\texttt{maxflows} & \texttt{net.netflow.maxflows} & 2{,}000{,}000 & concurrent flow ceiling \\
+\texttt{hashsize} & \texttt{net.netflow.hashsize} & 502{,}721 & flow hash table buckets ($\sim$3.9\,MB) \\
+\texttt{sndbuf} & \texttt{net.netflow.sndbuf} & 212{,}992 B & export socket send buffer \\
+\texttt{debug} & \texttt{net.netflow.debug} & 0 & verbose \texttt{dmesg} logging \\
+\texttt{promisc} & \texttt{net.netflow.promisc} & 0 & promiscuous capture toggle \\
+\texttt{natevents} & \texttt{net.netflow.natevents} & 0 & NAT event export toggle \\
+\texttt{exportcpu} & \texttt{net.netflow.exportcpu} & $-1$ & pin exporter thread to a CPU core \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{iptables target usage (legacy path, unused on \texttt{nf\_tables})}
+
+\begin{lstlisting}[language=bash]
+iptables -A FORWARD -j NETFLOW
+iptables -A INPUT   -j NETFLOW
+iptables -A OUTPUT  -j NETFLOW
+
+# interface-scoped variants
+iptables -I FORWARD -i eth0 -j NETFLOW   # ingress on eth0 only
+iptables -I OUTPUT  -o eth1 -j NETFLOW   # egress on eth1 only
+\end{lstlisting}
+
+\texttt{ipt\_netflow.init} (\S7.3) still performs this injection defensively on every start,
+even though it has no effect under \texttt{nf\_tables} -- harmless, but worth knowing it is
+dead code on this specific firmware target.
+
+\section{OS / system footprint audit}
+
+\begin{center}
+\begin{tabular}{@{}p{3.4cm}p{3.0cm}p{7.8cm}@{}}
+\toprule
+\textbf{Category} & \textbf{Persistent?} & \textbf{Detail} \\
+\midrule
+Kernel module load & dynamic & \texttt{insmod ipt\_NETFLOW.ko} into running kernel 5.15.150; binary at \texttt{/lib/modules/5.15.150/ipt\_NETFLOW.ko} \\
+Sysctl namespace & dynamic (sysfs) & registers \texttt{net.netflow.*} in \texttt{/sys/module/ipt\_NETFLOW/parameters/} \\
+Filesystem & \textcolor{okcol}{none} & no edits to \texttt{/etc/sysctl.conf} or \texttt{/etc/modules.d/} \\
+Routing / iptables & dynamic & hooks \texttt{x\_tables} directly; does not alter \texttt{ip\_forward}, MTUs, default policies, or routes \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Unloading (\texttt{rmmod ipt\_NETFLOW}) cleanly unregisters the \texttt{net.netflow.*} namespace
+and frees kernel memory -- the module leaves no residue once removed, which also means every
+one of the tuned parameters in \S3.2 is lost on unload \emph{and on reboot} unless something
+re-applies it at module-load time. That single fact is the hinge the entire incident in \S7
+turns on.
+
+\section{Observed load \& export health}
+
+\begin{lstlisting}[caption={Raw \texttt{/proc/net/stat/ipt\_netflow} dump}]
+ipt_NETFLOW 2.5.1, srcversion (null); aggr dir llist mac promisc+mpls samp-h vlan
+Protocol version 5 (netflow)
+Timeouts: active 1800s, inactive 15s. Maxflows 2000000
+Flow sampling is disabled.
+Promisc hack is disabled (observed 0 packets, discarded 0).
+Flows: active 27 (peak 683 reached 0d0h3m ago), mem 3932K, worker delay 10/100 [1..10]
+Hash: size 502721 (mem 3927K), metric 1.00 [1.00, 1.00, 1.00].
+  InHash: 98 pkt, 15K, InPDU 11, 3322.
+Rate: 0 bits/sec, 0 packets/sec; Avg 1 min: 457 bps, 0 pps; 5 min: 6344 bps, 0 pps
+cpu0  traffic: 27281 pkt, 10MB   drop: 0
+cpu1  traffic: 14013 pkt, 1MB    drop: 0
+cpu2  traffic: 59410 pkt, 7MB    drop: 0
+cpu3  traffic: 17185 pkt, 2MB    drop: 0
+Total traffic: 117889 pkt, 22MB  drop: 0, 0K
+Export: Rate 0 B/s; Total 3775 pkts, 2MB, 51303 flows; Errors 0; Traffic lost 0
+sock0: 127.0.0.1:2055, sndbuf 212992, filled 1, peak 1
+       err: sndbuf reached 0, connect 0, cberr 3775, other 0
+\end{lstlisting}
+
+\textbf{Reading the \texttt{cberr} counter.} 3{,}775 callback errors on \texttt{sock0} against
+zero send-buffer and zero connect errors is the signature of a UDP socket writing to a port with
+\emph{nothing listening} -- consistent with the export continuing correctly at the kernel layer
+while the forwarder on the receiving end was down between the restarts documented in \S7, not
+with any packet loss on the export path itself. Export accounting shows \textbf{zero} dropped
+packets and \textbf{zero} dropped bytes throughout.
+
+\subsection{Protocol \& TCP-flag reference (for SIEM rule authoring)}
+
+\begin{center}
+\begin{tabular}{@{}cp{3.2cm}p{9.4cm}@{}}
+\toprule
+\textbf{Proto \#} & \textbf{Name} & \textbf{Common context} \\
+\midrule
+1 & ICMP & ping, traceroute, IP-sweep reconnaissance \\
+2 & IGMP & multicast group management \\
+6 & TCP & HTTP/S, SSH, RDP, SMB -- most stateful connections \\
+17 & UDP & DNS, NTP, VoIP/video, SNMP \\
+47 & GRE & VPN tunnel encapsulation \\
+50 & ESP & IPsec payload encryption \\
+51 & AH & IPsec authentication header \\
+89 & OSPF & interior routing \\
+132 & SCTP & telecom signalling \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{center}
+\begin{tabular}{@{}cp{3.6cm}p{8.4cm}@{}}
+\toprule
+\textbf{Flags (sum)} & \textbf{Combination} & \textbf{Reading} \\
+\midrule
+2 & SYN & bare open attempt; repeated across many destination ports on tiny (40--52\,B) flows is the textbook \textbf{Nmap -sS} signature \\
+16 & ACK & rare alone; often an \textbf{ACK-scan} probe \\
+18 & SYN+ACK & handshake step 2 -- target accepted \\
+17 & FIN+ACK & normal graceful close \\
+20 & RST+ACK & refused -- closed port or firewall drop \\
+24 & PSH+ACK & data in flight -- dominant pattern for real web/SSH/RDP sessions \\
+27 & FIN+SYN+PSH+ACK & entire short session collapsed into one flow record \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textit{Example SIEM heuristics:} \texttt{proto=6, flags=2}, near-constant $\sim$40--52\,B size,
+fanning out across many destination ports $\to$ port-scan alert. \texttt{proto=1} always carries
+\texttt{flags=0} (ICMP has no TCP flags) -- a non-zero value there indicates a malformed or
+spoofed record. Repeated small \texttt{PSH+ACK} (24) flows to port 22 at a constant size is a
+reasonable brute-force heuristic.
+
+\section{Root-cause analysis --- the 2026-08-06 export outage}
+
+\subsection{Timeline}
+
+\begin{center}
+\begin{tabular}{@{}p{2.2cm}p{11.6cm}@{}}
+\toprule
+\textbf{Time (UTC+7)} & \textbf{Event} \\
+\midrule
+17:53:36 & User reports: \textit{``investigate the cause of not receiving the packet.''} \\
+17:54:02 & Forwarder patched in place to surface exceptions instead of silently swallowing them; process restarted. \\
+17:54:24 & Forwarder re-run unbuffered over SSH to observe errors live. \\
+18:20:31 & Session confirms \texttt{netflow\_forwarder.py} was forwarding correctly, then the SSH control channel drops (\texttt{Read from remote host 10.1.65.115: Connection timed out}). \\
+18:20:44 & Forwarder relaunched a second time as a fully detached background process so a dropped control session can no longer kill the data path. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Root cause}
+
+The failure is a \textbf{version mismatch between two independently-configured components}, not
+a crash or packet loss:
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item After a router reboot, \texttt{ipt\_NETFLOW.ko} re-loaded and fell back to its
+  configured default export version -- \textbf{NetFlow v9} -- rather than the v5 the deployment
+  intends.
+  \item \texttt{netflow\_forwarder.py} is hardcoded to accept only v5:
+  \begin{lstlisting}[language=Python]
+header = struct.unpack('!HHIIIIBBH', data[:24])
+version = header[0]
+...
+if version != 5: continue   # line 38 -- silently drops every v9 packet
+  \end{lstlisting}
+  \item The result: the kernel exported flows correctly, the forwarder received every UDP
+  datagram, and \texttt{continue} discarded each one before it could reach the collector --
+  with the bare \texttt{except Exception: pass} at the bottom of the loop (line 70) ensuring no
+  error would ever surface either way.
+\end{enumerate}
+
+\subsection{Why the default reverted to v9}
+
+\texttt{ipt\_netflow.init}, the very script responsible for re-applying tuned sysctls on every
+module start, defaults the protocol to v9 when no UCI override is present:
+
+\begin{lstlisting}[language=bash, caption={ipt\_netflow.init, line 10}]
+config_get protocol main protocol "9"
+...
+sysctl -w net.netflow.protocol="$protocol" >/dev/null 2>&1
+\end{lstlisting}
+
+If \texttt{/etc/config/ipt\_netflow} does not carry an explicit \texttt{protocol '5'} entry --
+or that UCI state does not survive whatever the reboot did -- the init script's own fallback
+default silently re-introduces v9 on every future boot. This is the actual mechanism behind
+``the router rebooted and stopped sending data'': nothing crashed, the system did exactly what
+its own default configuration told it to do.
+
+\subsection{Fix applied on-device}
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item Forced the running module back to v5: \texttt{sysctl -w net.netflow.protocol=5}.
+  \item Edited \texttt{/etc/init.d/ipt\_netflow} \emph{on the router} to persist v5 as the
+  effective default, intending to prevent the same regression on the next reboot.
+  \item Relaunched \texttt{netflow\_forwarder.py} as a detached daemon (\S6.1 timeline) after an
+  unrelated SSH control-channel timeout, so the data path no longer depends on the control
+  session staying open.
+\end{enumerate}
+
+\begin{critblock}{Unresolved --- workspace / device drift}
+The on-device edit to \texttt{/etc/init.d/ipt\_netflow} was made directly on the router over SSH
+and was \textbf{never ported back into this workspace}. The checked-out copy at
+\texttt{ipt\_netflow.init:10} in this repository still reads
+\texttt{config\_get protocol main protocol "9"} -- the exact default that caused the outage.
+Likewise, \texttt{netflow\_forwarder.py} in this workspace still contains the silent
+\texttt{except Exception: pass} at line 70 that was patched away on-device during triage (\S7.1,
+17:54:02) to make failures visible.
+
+\textbf{Consequence:} re-provisioning Sgate from this workspace as it stands today --
+reflashing, restoring from this package, or handing it to another router -- reproduces the exact
+failure mode just diagnosed. The fixes exist; they exist only on the live device.
+\end{critblock}
+
+%==================================================================
+\part*{Part II --- The Discovery / XDR System}
+\addcontentsline{toc}{part}{Part II --- The Discovery / XDR System}
+%==================================================================
+
+An endpoint discovery agent feeding a central collector and dashboard, used to build a live
+asset inventory of two distinct network contexts: Sgate's own LAN, and a separate segment
+reached over VPN for a deeper security assessment.
+
+\section{Pipeline \& agent architecture}
+
+\begin{lstlisting}[caption={Discovery pipeline}]
+[endpoint_agent_cpp]  --(POST /ingest, JSON)-->  [xdr_collector.py :9753]
+   17 discovery methods                               |
+   C++17, zero deps, <5MB RAM                          v
+                                              [xdr_state.json / dashboard/data.js]
+                                                          |
+                                                          v
+                                              [agent-dashboard/ -- live asset board]
+\end{lstlisting}
+
+The agent went through two generations: a Python prototype (\texttt{endpoint\_agent.py}, now
+retired) superseded by a native C++17 rewrite chosen for footprint and portability. The same
+source builds unmodified for Linux/OpenWrt, macOS, and Windows:
+
+\begin{lstlisting}[language=bash, caption={Cross-platform build}]
+# Linux / OpenWrt / macOS
+g++ -O3 -std=c++17 endpoint_agent.cpp -o endpoint_agent_cpp -pthread
+
+# Windows, MSVC
+cl /EHsc /O2 /std:c++17 endpoint_agent.cpp /Fe:endpoint_agent.exe ws2_32.lib iphlpapi.lib
+
+# Windows, MinGW
+g++ -O3 -std=c++17 endpoint_agent.cpp -o endpoint_agent.exe -lws2_32 -liphlpapi -pthread
+\end{lstlisting}
+
+\begin{lstlisting}[language=bash, caption={Scheduled run (every 15 minutes)}]
+*/15 * * * * /path/to/endpoint_agent_cpp > /var/log/xdr_latest.json 2>&1
+\end{lstlisting}
+
+\subsection{17 discovery methods}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{4.2cm}p{6.4cm}@{}}
+\toprule
+\textbf{Layer} & \textbf{Method} & \textbf{Yields} \\
+\midrule
+Layer 2 / neighbor & ARP cache (\texttt{/proc/net/arp}), ARP sweep, IPv6 neighbor cache, MAC OUI lookup & active MAC/IP pairs, vendor identity \\
+Liveness & ICMP sweep, non-blocking \texttt{connect()} across 35+ ports & host up/down, open-port set \\
+Name resolution & reverse DNS, NetBIOS (NBNS, UDP 137), LLMNR (UDP 5355), mDNS (UDP 5353) & hostnames, Windows computer names, Apple/IoT names \\
+Service discovery & SSDP/UPnP (\texttt{M-SEARCH}, UDP 1900), SMB negotiation (139/445), RTSP probe (554) & IoT/NAS/camera identity, Windows share presence, camera/NVR presence \\
+Fingerprint / banner & HTTP \texttt{Server:} header, SSH banner exchange, DHCP option 55/60 & software version, DHCP-assigned role \\
+Fusion & thread-safe hash merge across all of the above & one JSON record per host \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Device classification matrix}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}p{9.9cm}@{}}
+\toprule
+\textbf{Class} & \textbf{Signal combination} \\
+\midrule
+Router / Gateway & IP ends in \texttt{.1} + DHCP server role + router-style HTTP banner \\
+Windows PC / Laptop & SMB (135/139/445) + hostname \texttt{DESKTOP-}/\texttt{LAPTOP-} + Intel/Dell OUI \\
+Windows Server & SMB + database port (1433/3306) or VMware-auth (902) or LDAP (389) \\
+Linux Server & OpenSSH banner + HTTP server + Linux-style hostname \\
+Apple Mac & Apple OUI + OpenSSH 9.x / VNC (5900) + AirPlay (\texttt{AirTunes} banner) \\
+Apple iPhone / iPad & Apple OUI + \texttt{IphoneSync} (62078) + AirPlay mDNS \\
+Phone / Tablet (Android) & hostname pattern (\texttt{Redmi}, \texttt{Galaxy}, \texttt{OPPO}, \texttt{Vivo}, ...) + mobile OUI \\
+Network printer & IPP (631) + PJL (9100) + Canon/HP/Epson OUI \\
+IP camera / NVR & RTSP (554) + Hikvision/Dahua/Axis OUI \\
+NAS & Synology/QNAP OUI + SMB + \texttt{DSM}/\texttt{QTS} HTTP banner \\
+Raspberry Pi & Raspberry Pi OUI + SSH banner + mDNS \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Output schema}
+
+\begin{lstlisting}[caption={Agent JSON output (README\_CPP\_AGENT.md example)}]
+{
+  "timestamp": 1784803920,
+  "scanner_ip": "192.168.88.114",
+  "total_discovered": 28,
+  "neighbors": [
+    {
+      "ip": "192.168.88.1",
+      "mac": "cc:71:90:a2:8b:90",
+      "vendor": "VNPT Technology",
+      "hostname": "_gateway",
+      "device_fingerprint": "Router / Gateway (DHCP Server)",
+      "open_ports": [
+        {"port": 22, "service": "SSH", "proto": "TCP", "banner": "SSH-2.0-dropbear"},
+        {"port": 80, "service": "HTTP", "proto": "TCP", "banner": "Server: server"}
+      ],
+      "sources": ["ARP", "C++ Native Scan"]
+    }
+  ]
+}
+\end{lstlisting}
+
+\section{Collector environment (Sgate)}
+
+Python 3.11.7 runs from a custom build under \texttt{/mnt/data/usr/bin} -- not the OpenWrt
+package-feed default -- via \texttt{LD\_LIBRARY\_PATH=/mnt/data/usr/lib}.
+
+\subsection{Installed Python packages}
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{4.4cm}p{2.2cm}p{7.0cm}@{}}
+\caption{\texttt{opkg list-installed} -- Python runtime packages} \\
+\toprule
+\textbf{Package} & \textbf{Version} & \textbf{Purpose} \\
+\midrule
+\endfirsthead
+\multicolumn{3}{l}{\textit{(continued)}}\\
+\toprule
+\textbf{Package} & \textbf{Version} & \textbf{Purpose} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\texttt{python3} & 3.11.7-1 & full interpreter \\
+\texttt{python3-base} & 3.11.7-1 & minimal core engine \\
+\texttt{libpython3-3.11} & 3.11.7-1 & shared C library \\
+\texttt{python3-asyncio} & 3.11.7-1 & async I/O networking \\
+\texttt{python3-cgi} & 3.11.7-1 & CGI HTTP handling \\
+\texttt{python3-cgitb} & 3.11.7-1 & CGI traceback manager \\
+\texttt{python3-codecs} & 3.11.7-1 & encoding/decoding \\
+\texttt{python3-ctypes} & 3.11.7-1 & foreign-function interface \\
+\texttt{python3-dbm} & 3.11.7-1 & key-value DBM interface \\
+\texttt{python3-decimal} & 3.11.7-1 & fixed-point arithmetic \\
+\texttt{python3-distutils} & 3.11.7-1 & packaging/build utilities \\
+\texttt{python3-email} & 3.11.7-1 & email/MIME parsing \\
+\texttt{python3-light} & 3.11.7-1 & lightweight core \\
+\texttt{python3-logging} & 3.11.7-1 & standard logging \\
+\texttt{python3-lzma} & 3.11.7-1 & LZMA compression \\
+\texttt{python3-multiprocessing} & 3.11.7-1 & process-based parallelism \\
+\texttt{python3-ncurses} & 3.11.7-1 & terminal UI \\
+\texttt{python3-openssl} & 3.11.7-1 & OpenSSL bindings \\
+\texttt{python3-pydoc} & 3.11.7-1 & documentation generator \\
+\texttt{python3-readline} & 3.11.7-1 & line editing/completion \\
+\texttt{python3-sqlite3} & 3.11.7-1 & SQLite3 interface \\
+\texttt{python3-unittest} & 3.11.7-1 & unit-testing framework \\
+\texttt{python3-urllib} & 3.11.7-1 & URL/HTTP client \\
+\texttt{python3-uuid} & 3.11.7-1 & UUID generation \\
+\texttt{python3-xml} & 3.11.7-1 & XML/DOM parsing \\
+\end{longtable}
+\end{center}
+
+\subsection{Script inventory}
+
+\begin{center}
+\begin{tabular}{@{}p{4.0cm}p{6.6cm}p{2.2cm}@{}}
+\toprule
+\textbf{Script} & \textbf{Role} & \textbf{Status} \\
+\midrule
+\texttt{xdr\_collector.py} & web server + \texttt{/ingest} endpoint, port 9753, serves the dashboard (\texttt{procd} service \texttt{xdr-collector}, PID observed 24192) & \textcolor{okcol}{active} \\
+\texttt{endpoint\_agent.py} & legacy Python scanner & retired \\
+\texttt{netflow\_dumper(\_full).py} & raw NetFlow v5 $\to$ CSV capture & standby \\
+\texttt{populate\_hosts.py} & hostname enrichment for IP/MAC map & standby \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Asset inventory}
+
+Two independently-timestamped datasets exist in the workspace; both are shown in full because
+they describe different vantage points and neither supersedes the other.
+
+\subsection{Sgate's own LAN --- \texttt{10.1.65.0/24} (live collector state)}
+
+Pulled from \texttt{sgate\_xdr\_state.json}, the collector's own merged device table
+(\texttt{seen\_by: ["OpenWrt"]}, last-seen epoch \texttt{1784797221}). Host \texttt{.115}
+identifies itself via \texttt{"sources": ["TCP Scan", "Self"]} with \texttt{hostname: "OpenWrt"}
+-- this is Sgate scanning its own segment, which is also how its LAN address and its Tailscale
+address (\S0) are confirmed to be the same physical node rather than two separate hosts.
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{1.9cm}p{2.7cm}p{2.9cm}p{2.8cm}p{3.2cm}@{}}
+\caption{Live collector state, \texttt{10.1.65.0/24}} \\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Notable ports} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{l}{\textit{(continued)}}\\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Notable ports} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+.65 & 14:b3:a1:52:2a:00 & Juniper Networks & Linux/macOS/Android (TTL$\le$64) & -- \\
+.68 & c0:18:03:b9:ce:1c & HP Inc. & Windows RDP host & 3389, 443 \\
+.71 & 5c:60:ba:b5:89:fa & HP Inc. & Network printer (IPP/PJL) & 80, 443, 631, 8080, 9100 (nginx) \\
+.72 & cc:71:90:a2:8b:8e & VNPT Technology & Linux/macOS/Android & -- \\
+.73 & 30:b5:c2:88:33:99 & TP-Link & Linux/macOS/Android & -- \\
+.74 & f4:b5:20:6c:e6:9b & Biostar Microtech & \warnsev Windows Server & 80 (IIS 10.0), 135 (RPC/DCOM), \textbf{3306 (MySQL -- host-block banner)} \\
+.75 & 7c:8a:e1:b3:7a:e9 & Compal Information & Windows Domain Controller & 135, 139, 445 \\
+.80 & c0:18:03:b9:a5:5a & HP Inc. & \critsev Windows Domain Controller & 135, 139, 445, 3389, \textbf{3306 (MySQL 8.0.46, full handshake)} \\
+.88 & 70:b5:e8:62:4e:83 & Dell Inc. & Windows RDP host & 3389 \\
+.93 & 70:b5:e8:35:a7:83 & Dell Inc. & Windows Domain Controller & 80, 135, 139, 443, 445, 3389 \\
+.96 & c0:18:03:b9:a5:89 & HP Inc. & Windows Domain Controller & 135, 139, 445 \\
+.100 & 9c:6b:00:ce:2b:46 & Unknown & unknown host & -- \\
+.115 & 60:be:b4:2d:ea:28 & S-Bluetech co. & \textbf{Sgate itself} (self-scan) & 22 (dropbear), 53, 80, 443 \\
+.125 & 70:b5:e8:30:9a:44 & Dell Inc. & \warnsev custom endpoint & \textbf{3306 (MySQL -- host-block banner)} \\
+\end{longtable}
+\end{center}
+
+\begin{warnblock}{Reading this network}
+Fourteen neighbours beyond Sgate itself, and \emph{five} of them (.75, .80, .93, .96, plus .74
+partially) present Windows-domain service signatures --- SMB/RPC/RDP together --- which is
+consistent with a real corporate Windows domain sitting directly behind this firewall. Host
+\texttt{.80} answers a full MySQL 8.0.46 protocol handshake on 3306 with no network-layer
+restriction visible from here; \texttt{.74} and \texttt{.125} return a MySQL protocol error
+naming \texttt{10.1.65.115} explicitly (\textit{``Host `10.1.65.115' is not allowed to connect to
+this M[ySQL server]''}) -- this is a host-based grant check, so it proves the port is live and
+speaking MySQL even though this particular caller is denied. All three deserve a firewall rule
+restricting 3306 to expected application hosts only, not host-based MySQL grants alone.
+\end{warnblock}
+
+\subsection{VPN-reached segment --- \texttt{192.168.88.0/24} (Nmap deep scan)}
+
+Nmap 7.99, TCP SYN + UDP + OS fingerprinting, scanned 2026-07-23. 27 hosts, 110 services
+(56 TCP + 54 UDP).
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{1.6cm}p{2.6cm}p{2.6cm}p{2.9cm}p{3.8cm}@{}}
+\caption{Nmap deep scan, \texttt{192.168.88.0/24}} \\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Notable ports} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{l}{\textit{(continued)}}\\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Notable ports} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+.1 & cc:71:90:a2:8b:90 & VNPT & Gateway / OpenWrt & 22, 53, 80, 443, 9000/tcp; 67,69,631,1701,3283/udp \\
+.100 & b6:31:2f:dc:cf:e5 & Unknown & Silent host & none \\
+.107 & e4:5e:37:ba:a1:08 & Unknown & \warnsev Custom endpoint & \textbf{3306 (MariaDB 11.2.0)}, 5357 (UPnP) \\
+.112 & 1e:33:0d:08:8b:85 & Apple & macOS workstation & 22 (OpenSSH 9.9), 5900 (VNC), 5000/7000 (AirPlay) \\
+.113 & 58:6c:25:80:cb:f4 & Unknown & Custom endpoint & 80/443 (IIS 10.0), 5357 \\
+.114 & e8:6a:64:4d:a6:95 & Lenovo (LCFC) & \textbf{scanner host} & -- \\
+.116 & ae:b2:a5:c7:a8:68 & Unknown & Silent (Linux/macOS/Android) & none \\
+.119 & 92:65:d9:37:74:ec & Apple & Apple device & 49152/tcp; 5353/udp \\
+.120 & 88:d8:2e:c5:af:da & Intel & Windows + DB & 135, 139, 445, \textbf{3306 (MySQL 8.0.44)} \\
+.124 & 54:14:f3:b2:d4:eb & Intel & Windows + IPSec VPN$^{\dagger}$ & 22 (OpenSSH-Win 9.5), 135, 139, 445, 500/4500 (IKE/NAT-T) \\
+.129 & 90:09:df:80:36:c1 & Intel & Silent & none \\
+.132 & -- & -- & Silent (Linux/macOS/Android) & none \\
+.135 & f0:1d:bc:91:76:e4 & Microsoft & Windows SMB host & 135, 139, 445 \\
+.140 & 54:14:f3:b2:d4:eb & Intel & \critsev Ubuntu, EOL SSH$^{\dagger}$ & \textbf{22 (OpenSSH 7.2p2)}, 68, 69, 631, 5353 \\
+.144 & 28:d0:43:f6:2b:58 & Unknown & Silent & none \\
+.149 & 2c:8d:b1:d3:79:e9 & Intel & Windows SMB host & 135, 139, 445 \\
+.157 & 60:f2:62:8d:bc:6a & Intel & Windows + VMware + IPSec & 135,139,445,902,2869,5357; 500/4500 \\
+.159 & 32:7b:b0:d5:0f:a8 & Liteon & Apple iOS endpoint & 62078 (iPhoneSync) \\
+.164 & -- & -- & Silent & none \\
+.169 & f4:96:34:3a:17:22 & Intel & Windows PC/Laptop & 135 only (host firewall active) \\
+.172 & d0:39:57:28:62:2f & Liteon & \critsev Ubuntu, EOL SSH & \textbf{22 (OpenSSH 7.2p2)}, 68, 69, 500, 631, 5353 \\
+.173 & ee:87:4c:45:db:de & Unknown & macOS multi-service & 88 (Kerberos), \textbf{3306 (MySQL, unauth)}, 5900, 5000/7000 \\
+.176 & be:f5:cc:79:89:d1 & Apple/Intel & Apple iOS (reclassified) & 62078 (iPhoneSync) \\
+.177 & d0:39:57:28:62:2f & Liteon & \warnsev MySQL server & \textbf{3306 (MySQL, unauth)} \\
+.178 & 7c:b2:7d:a0:23:0a & Intel & \critsev \texttt{h4x0rc.lan} -- ancient Linux/ESX & none visible (hardened) \\
+.179 & -- & -- & Silent & none \\
+.180 & 58:6c:25:80:cb:f4 & Intel & Windows + IIS + VMware + IPSec & 80,135,139,445,902,7070; 500/4500 \\
+\end{longtable}
+\end{center}
+
+\textit{$^{\dagger}$See the data-quality note below -- \texttt{.124} and \texttt{.140} share a
+MAC address in the source scan despite conflicting OS labels.}
+
+\subsection{Apple devices, detailed (7 found)}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{1.6cm}p{7.0cm}p{5.2cm}@{}}
+\toprule
+\textbf{IP} & \textbf{Profile} & \textbf{Services} \\
+\midrule
+.112 & macOS workstation/server & SSH (OpenSSH 9.9), VNC (Apple Remote Desktop), AirPlay/AirTunes 870.14.1 \\
+.173 & macOS multi-service host (\texttt{Mac.local}) & VNC, AirPlay 870.14.1, MySQL (access-controlled), Redis 6379, dynamic RPC \\
+.118 & AirPlay receiver (\texttt{Mac.lan}) & AirTunes/AirPlay 925.5.1 \\
+.119 & iPhone/mobile & iPhoneSync (62078), dynamic RPC \\
+.100 & Apple endpoint & stealth firewall, no open ports \\
+.159 & Apple iOS endpoint & iPhoneSync (62078) \\
+.176 & Silent Apple/Intel endpoint & no open ports (reclassified from ``standard host'' after a second probe pass surfaced iPhoneSync) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Standard-host reclassification (targeted re-probe, 4 hosts)}
+
+\begin{center}
+\begin{tabular}{@{}p{1.6cm}p{4.4cm}p{7.8cm}@{}}
+\toprule
+\textbf{IP} & \textbf{Reclassified as} & \textbf{Evidence} \\
+\midrule
+.169 (\texttt{HNhung.lan}) & Windows PC/Laptop & 135/tcp open, all SMB/NetBIOS filtered -- host firewall active \\
+.176 & Mobile phone/tablet (iOS) & 62078/tcp \texttt{IphoneSync} answered on a second pass \\
+.178 (\texttt{h4x0rc.lan}) & Hardened standard host & 22/tcp closed (RST); all else \texttt{admin-prohibited} \\
+.144 (\texttt{Rivershen.lan}) & Offline / silent & no response to any TCP/UDP probe \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Findings \& security assessment}
+
+\subsection{\texttt{h4x0rc.lan} --- deep-dive (192.168.88.178)}
+
+\begin{critblock}{CRITICAL --- unverified legacy appliance}
+\textbf{Identity.} Custom local hostname (not vendor-assigned), MAC OUI \texttt{7C:B2:7D}
+(Intel), one Wi-Fi hop from the scanner.\\[4pt]
+\textbf{TCP/IP stack fingerprint.} Nmap matches \textbf{Linux 2.6.11--2.6.39 / VMware ESX 3.0.2}
+-- software dated 2005--2007, carrying hundreds of publicly known CVEs by now.\\[4pt]
+\textbf{Firewall posture.} Port 22 returns a bare \texttt{RST}; every other probed port returns
+\texttt{ICMP admin-prohibited}; all UDP probes are ignored outright. This is a deliberately
+hardened host, not a careless leftover.\\[4pt]
+\textbf{Assessment.} The combination of a provocative chosen hostname, a legacy kernel
+signature, and aggressive filtering reads as a hardened appliance, a security-research VM, or
+an intentional honeypot -- but the kernel vintage alone means the firewall is currently the
+\emph{only} control in front of a stack with a very large known-vulnerability surface. It should
+be identified positively (owner, purpose, patch plan) rather than left as ``the host that
+filters everything, so it's probably fine.''
+\end{critblock}
+
+\subsection{Consolidated findings}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}cp{2.6cm}p{9.6cm}@{}}
+\toprule
+\textbf{Sev.} & \textbf{Host(s)} & \textbf{Finding} \\
+\midrule
+\critsev & .178 \texttt{h4x0rc.lan} & Linux 2.6.x / ESX 3.0.2 fingerprint; mitigated only by its own host firewall \\
+\critsev & .140 & OpenSSH 7.2p2 -- EOL, \texttt{CVE-2016-6210}, \texttt{CVE-2016-10009} \\
+\critsev & .172 & Second host on the same EOL OpenSSH 7.2p2 build \\
+\critsev & .80 (10.1.65.x) & MySQL 8.0.46 answers a full handshake with no visible network restriction \\
+\warnsev & .107, .120, .173, .177 & MySQL/MariaDB reachable on 3306/tcp; two answer ``unauthorized'' rather than closed \\
+\warnsev & .74, .125 (10.1.65.x) & MySQL host-block errors confirm 3306 is live and speaking MySQL protocol \\
+\warnsev & .124, .157, .180 & IPSec/IKE (UDP 500 + NAT-T 4500) exposed alongside full SMB/RPC \\
+\infosev & .176 & Reclassified from ``silent'' to Apple iOS only after a second probe pass -- silent hosts deserve re-checking \\
+\infosev & .124 / .140 & Duplicate MAC across two IPs with contradictory OS labels -- data-quality issue, see below \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{noteblock}{Data-quality note}
+The raw Nmap report lists MAC \texttt{54:14:f3:b2:d4:eb} against both \texttt{.124} and
+\texttt{.140}, with contradictory device classes (VPN/Windows host vs.\ Ubuntu SSH host). This
+is almost certainly a report-generation artifact in the source scan rather than one physical NIC
+answering on two IPs -- both rows are reproduced faithfully in \S4.2 above, but neither
+classification should be acted on until a targeted two-host re-probe resolves it.
+\end{noteblock}
+
+\section{Illustrative topology visualizations}
+
+The images below are \textbf{simulated / illustrative} network diagrams produced for
+presentation purposes -- a generic 10-PC enterprise topology used to reason about NetFlow
+placement and SIEM correlation. They do not depict the literal 27-host or 15-host inventories in
+\S4; they are included here because they are the visual reference the rest of the team associates
+with ``the NetFlow diagram,'' and it is worth being explicit that the map and the territory are
+not the same artifact.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{overall_topology.jpg}
+  \caption{Simulated 3-tier enterprise topology: Layer-2 firewall (NetFlow), SIEM, PC endpoints, wireless segment.}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\linewidth]{star_topology_10pcs_styled.jpg}
+  \caption{Simulated 10-PC star topology used for the attack-simulation exercises referenced in \S8.}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{pc_mesh_tree.jpg}
+  \caption{Simulated peer-to-peer discovery mesh across 25 PC endpoints.}
+\end{figure}
+
+%==================================================================
+\part*{Part III --- Working-tree Reconciliation}
+\addcontentsline{toc}{part}{Part III --- Working-tree Reconciliation}
+%==================================================================
+
+\section{Untracked footprint in the OpenWrt SDK checkout}
+
+Both systems leave real, uncommitted footprint in this \texttt{openwrt} SDK checkout.
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}p{9.6cm}@{}}
+\toprule
+\textbf{Group} & \textbf{Representative paths} \\
+\midrule
+NetFlow package + LuCI & \texttt{package/network/ipt-netflow/}, \texttt{ipt-netflow/}, \texttt{ipt\_netflow.init}, \texttt{ipt\_netflow.lua}, \texttt{ipt\_netflow\_acl.json}, \texttt{realtime.htm}, \texttt{*.ipk} \\
+NetFlow captures & \texttt{netflow\_stats.csv}, \texttt{raw\_netflow*.csv}, \texttt{netflow\_from\_firewall.csv}, \texttt{netflow\_forwarder.py} \\
+Discovery agent + dashboard & \texttt{endpoint\_agent.\{py,cpp\}}, \texttt{endpoint\_agent\_cpp}, \texttt{endpoint\_agent\_x86*}, \texttt{agent-dashboard/}, \texttt{XDR/} \\
+Scan output snapshots & \texttt{*\_scan.json}, \texttt{openwrt\_discovery\_results.\{json,csv\}}, \texttt{sgate\_xdr\_state.json} \\
+Adjacent, out of scope here & \texttt{attack\_simulation\_scenario.*}, \texttt{deploy\_*.sh}, topology \texttt{*.jpg}, \texttt{offline\_packages/} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Because this checkout is the OpenWrt build SDK, none of the above belongs in a commit here.
+\texttt{package/network/ipt-netflow/} is the one exception worth eventually upstreaming or
+splitting into its own repository -- once the reboot-persistence fix from Part I, \S7 is ported
+back from the live device.
+
+%==================================================================
+\part*{Part IV --- Risk Register \& Next Actions}
+\addcontentsline{toc}{part}{Part IV --- Risk Register \& Next Actions}
+%==================================================================
+
+\section{Consolidated risk register}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}cp{5.4cm}p{6.7cm}@{}}
+\toprule
+\textbf{Sev.} & \textbf{Risk} & \textbf{Status} \\
+\midrule
+\critsev & \texttt{ipt\_netflow.init} in this workspace defaults to protocol v9; the running device's v5 fix is not reflected here & \textbf{open} -- \S7.5 \\
+\critsev & \texttt{netflow\_forwarder.py} silently swallows all exceptions (line 70) in this workspace; the debug patch applied on-device is not reflected here & \textbf{open} -- \S7.5 \\
+\critsev & \texttt{h4x0rc.lan} (.178) -- unverified legacy Linux/ESX host & \textbf{open} -- \S5.1 \\
+\critsev & Two EOL OpenSSH 7.2p2 Ubuntu hosts (.140, .172) & \textbf{open} -- \S5.2 \\
+\warnsev & Forwarder daemon has already needed two manual relaunches after control-channel drops & partially mitigated (detached process); no supervised respawn yet \\
+\warnsev & Five exposed MySQL/MariaDB endpoints across both networks & \textbf{open} -- \S5.2 \\
+\warnsev & Three IPSec/IKE endpoints double as full Windows file/print hosts & \textbf{open} -- \S5.2 \\
+\infosev & \texttt{.124}/\texttt{.140} MAC collision -- scan data quality & needs re-probe \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Recommended next actions}
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Port the on-device NetFlow fixes back into this workspace.} Update
+  \texttt{ipt\_netflow.init:10} to default \texttt{protocol} to \texttt{5}, and replace the bare
+  \texttt{except Exception: pass} in \texttt{netflow\_forwarder.py:70} with logged error output,
+  matching what was already deployed live on 2026-08-06. Without this, the next reflash or
+  redeploy from this repository reproduces the exact outage investigated in Part~I, \S7.
+  \item \textbf{Move the forwarder from a detached process to a supervised service.} It has
+  already required two manual relaunches after control-channel interruptions; a \texttt{procd}
+  service definition (mirroring \texttt{xdr-collector}'s pattern) would respawn it automatically.
+  \item \textbf{Positively identify \texttt{h4x0rc.lan}.} Confirm ownership and purpose before
+  trusting its own host firewall as the sole control against a kernel-2.6-era attack surface.
+  \item \textbf{Patch, replace, or isolate the two EOL OpenSSH 7.2p2 hosts} (\texttt{.140},
+  \texttt{.172}) onto a restricted VLAN if they cannot be upgraded immediately.
+  \item \textbf{Restrict the five exposed MySQL/MariaDB endpoints} to known application hosts at
+  the network layer -- host-based MySQL grants (as seen on \texttt{.74}/\texttt{.125}) are not a
+  substitute for a firewall rule.
+  \item \textbf{Re-probe \texttt{.124} and \texttt{.140} individually} to resolve the MAC-address
+  collision before acting on either host's classification.
+\end{enumerate}
+
+\newpage
+\appendix
+\section*{Appendix A --- Representative live JSON record}
+\addcontentsline{toc}{section}{Appendix A --- Representative live JSON record}
+
+\begin{lstlisting}[caption={\texttt{sgate\_xdr\_state.json}, host 10.1.65.80 (excerpt)}]
+"10.1.65.80": {
+  "ip": "10.1.65.80",
+  "mac": "c0:18:03:b9:a5:5a",
+  "vendor": "HP Inc.",
+  "hostname": "Unknown",
+  "device_fingerprint": "Windows Domain Controller / Enterprise Server",
+  "open_ports": [
+    {"port": 445, "service": "SMB"},
+    {"port": 3389, "service": "RDP"},
+    {"port": 139, "service": "NBSS"},
+    {"port": 135, "service": "RPC/DCOM"},
+    {"port": 3306, "service": "MySQL",
+     "banner": "<binary MySQL 8.0.46 greeting, protocol v10 handshake>"}
+  ],
+  "sources": ["TCP Scan", "ARP"],
+  "last_seen": 1784797221,
+  "seen_by": ["OpenWrt"]
+}
+\end{lstlisting}
+
+\section*{Appendix B --- Source traceability}
+\addcontentsline{toc}{section}{Appendix B --- Source traceability}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{4.6cm}p{8.6cm}@{}}
+\toprule
+\textbf{Claim area} & \textbf{Source path} \\
+\midrule
+Package build \& patches & \texttt{package/network/ipt-netflow/\{Makefile,patches/,Readme.md\}} \\
+Init script default (v9) & \texttt{ipt\_netflow.init} (this workspace, line 10) \\
+Forwarder version filter & \texttt{netflow\_forwarder.py} (this workspace, lines 38, 70) \\
+Live NetFlow stats & session note \texttt{netflow\_stats.md} \\
+Protocol/TCP-flag reference & session note \texttt{netflow\_protocol\_tcp\_flags\_reference.md} \\
+Upstream/local \& package/live comparisons & session notes \texttt{local\_openwrt\_ipt\_netflow\_analysis.md}, \texttt{ipt\_netflow\_comparison.md} \\
+OS footprint audit & session note \texttt{ipt\_netflow\_os\_changes\_audit.md} \\
+Incident timeline \& root cause & Antigravity transcript, session \texttt{38d73099-...}, steps 3358--3399 \\
+C++ agent architecture & session note \texttt{README\_CPP\_AGENT.md} \\
+Python/collector environment & session note \texttt{python\_packages\_and\_services\_audit.md} \\
+Live 10.1.65.0/24 inventory & \texttt{sgate\_xdr\_state.json} (this workspace) \\
+192.168.88.0/24 deep scan & session notes \texttt{nmap\_scan\_results.md}, \texttt{apple\_devices\_scan.md}, \texttt{standard\_hosts\_scan.md} \\
+\texttt{h4x0rc.lan} deep-dive & session note \texttt{h4x0rc\_investigation.md} \\
+Topology imagery & \texttt{overall\_topology.jpg}, \texttt{star\_topology\_10pcs\_styled.jpg}, \texttt{pc\_mesh\_tree.jpg} (this workspace) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

@@ -1,0 +1,50 @@
+
+--------------------------------------------------
+1. MA GIAO THUC IP (PROTOCOL NUMBERS)
+--------------------------------------------------
+Truong Protocol trong NetFlow la mot so nguyen dai dien cho giao thuc nam tren tang Network (Layer 3) theo chuan cua IANA.
+
+Ma so | Ten Giao thuc | Mo ta va Ung dung pho bien
+--------------------------------------------------
+1     | ICMP          | Internet Control Message Protocol. Thuong thay trong Ping, Traceroute, cac lenh do quet mang (IP Sweep).
+2     | IGMP          | Internet Group Management Protocol. Dung cho Multicast.
+6     | TCP           | Transmission Control Protocol. Thuong thay trong HTTP/HTTPS, SSH, RDP, SMB va hau het cac ket noi dang tin cay.
+17    | UDP           | User Datagram Protocol. Thuong thay trong DNS (53), NTP (123), Video/Voice call, SNMP.
+47    | GRE           | Generic Routing Encapsulation. Giao thuc dong goi duong ham VPN.
+50    | ESP           | Encapsulating Security Payload. Dung trong IPsec VPN de ma hoa du lieu.
+51    | AH            | Authentication Header. Dung trong IPsec VPN de xac thuc.
+89    | OSPF          | Open Shortest Path First. Giao thuc dinh tuyen noi bo.
+132   | SCTP          | Stream Control Transmission Protocol. Thuong dung trong mang vien thong.
+
+
+--------------------------------------------------
+2. CO TCP (TCP FLAGS)
+--------------------------------------------------
+Truong TCP_Flags trong NetFlow la tong (hoac bieu dien thap phan - decimal) cua cac bit co (flags) TCP trong suot vong doi cua luong (flow) do. 
+
+2.1. Gia tri co ban cua tung co (Bit Values)
+--------------------------------------------------
+Co (Flag) | Gia tri (Decimal) | Y nghia (Chuc nang)
+FIN       | 1                 | Finish: Yeu cau ket thuc ket noi binh thuong mot chieu.
+SYN       | 2                 | Synchronize: Bat tay thiet lap ket noi ban dau (Buoc 1 cua 3-way handshake).
+RST       | 4                 | Reset: Ngat ket noi ngay lap tuc (Bat thuong hoac tu choi ket noi).
+PSH       | 8                 | Push: Yeu cau day du lieu thang len ung dung ngay lap tuc (Khong qua buffer).
+ACK       | 16                | Acknowledgment: Xac nhan da nhan duoc goi tin (Co mat trong hau het moi goi tin ngoai tru SYN ban dau).
+URG       | 32                | Urgent: Du lieu khan cap.
+ECE       | 64                | ECN-Echo: Lien quan den kiem soat tac nghen mang (Congestion Control).
+CWR       | 128               | Congestion Window Reduced: Lien quan den kiem soat tac nghen mang.
+
+2.2. Cac to hop gia tri thuong gap (Common Combinations)
+--------------------------------------------------
+Vi NetFlow tong hop toan bo cac goi tin trong mot "luong" (flow), nen gia tri TCP_Flags ban nhan duoc thuong la phep cong (OR/Sum) cua cac co xuat hien trong luong do.
+
+Gia tri | To hop Co               | Ngu canh / Phan tich Bat thuong (SIEM Use-case)
+--------------------------------------------------
+2       | SYN                     | Chi co SYN. Gap khi bat dau ket noi ma chua nhan duoc phan hoi, hoac dac trung cua TCP SYN Port Scan (Nmap -sS).
+16      | ACK                     | Goi tin chi xac nhan. Rat hiem khi dung 1 minh trong Netflow tru khi flow bi ngat quang, hoac tan cong ACK Scan.
+18      | SYN + ACK (2+16)        | Buoc 2 cua qua trinh bat tay. Server dong y ket noi.
+17      | FIN + ACK (1+16)        | Luong ket thuc binh thuong.
+20      | RST + ACK (4+16)        | Ket noi bi tu choi (Vi du: Server tra ve khi cong dong hoac firewall chan).
+24      | PSH + ACK (8+16)        | Luong co chua du lieu thuc te dang duoc truyen di. (Thuong gap nhat trong cac ket noi Web/SSH/RDP co truyen tai data).
+27      | FIN+SYN+PSH+ACK (1+2+8+16)| Toan bo vong doi cua mot ket noi rat ngan (Tu luc mo ket noi, truyen data, den luc dong ket noi xay ra rat nhanh trong 1 flow).
+

@@ -1,0 +1,37 @@
+diff -ur a/ipt_NETFLOW.c b/ipt_NETFLOW.c
+--- a/ipt_NETFLOW.c	2026-07-06 15:43:10.099143968 +0700
++++ b/ipt_NETFLOW.c	2026-07-06 15:43:10.148524784 +0700
+@@ -753,10 +753,10 @@
+ 		    get_sampler_interval());
+ 		if (get_sampler_mode() != SAMPLER_HASH)
+ 			seq_printf(seq, " Flows selected %lu, discarded %lu.",
+-			    atomic64_read(&flows_selected),
+-			    atomic64_read(&flows_observed) - atomic64_read(&flows_selected));
++			    (unsigned long)atomic64_read(&flows_selected),
++			    (unsigned long)atomic64_read(&flows_observed) - (unsigned long)atomic64_read(&flows_selected));
+ 		else
+-			seq_printf(seq, " Flows selected %lu.", atomic64_read(&flows_selected));
++			seq_printf(seq, " Flows selected %lu.", (unsigned long)atomic64_read(&flows_selected));
+ 		seq_printf(seq, " Pkts selected %llu, discarded %llu.\n",
+ 		    t.pkts_selected,
+ 		    t.pkts_observed - t.pkts_selected);
+@@ -2213,7 +2213,7 @@
+ 	default:
+ 		printk(KERN_ERR "ipt_NETFLOW: sampler parse error (%s '%s').\n",
+ 		    "unknown mode", ptr);
+-		ret = -EINVAL;
++		ret = -EINVAL; fallthrough;
+ 		/* FALLTHROUGH */
+ 	case '\0': /* empty */
+ 	case 'n':  /* none */
+@@ -3924,8 +3924,8 @@
+ 		case samplingPopulation:
+ 		case FLOW_SAMPLER_RANDOM_INTERVAL:
+ 						put_unaligned_be16(get_sampler_interval(), ptr); break;
+-		case selectorIDTotalFlowsObserved: put_unaligned_be64(atomic64_read(&flows_observed), ptr); break;
+-		case selectorIDTotalFlowsSelected: put_unaligned_be64(atomic64_read(&flows_selected), ptr); break;
++		case selectorIDTotalFlowsObserved: put_unaligned_be64((unsigned long)atomic64_read(&flows_observed), ptr); break;
++		case selectorIDTotalFlowsSelected: put_unaligned_be64((unsigned long)atomic64_read(&flows_selected), ptr); break;
+ 		case selectorIdTotalPktsObserved:  put_unaligned_be64(st->pkts_observed, ptr); break;
+ 		case selectorIdTotalPktsSelected:  put_unaligned_be64(st->pkts_selected, ptr); break;
+ #endif

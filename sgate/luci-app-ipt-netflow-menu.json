@@ -1,0 +1,10 @@
+{
+	"admin/network/ipt_netflow": {
+		"title": "NetFlow",
+		"order": 90,
+		"action": {
+			"type": "template",
+			"path": "ipt_netflow/realtime"
+		}
+	}
+}

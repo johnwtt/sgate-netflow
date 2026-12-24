@@ -1,0 +1,242 @@
+<%+header%>
+<h2 name="content"><%:NetFlow Real-Time Monitor%></h2>
+<div class="cbi-map-descr"><%:Live NetFlow metrics streaming directly from the router's kernel.%></div>
+
+<fieldset class="cbi-section">
+    <legend><%:Live Traffic Rate (NetFlow Processor)%></legend>
+    <div style="width: 100%; text-align: center; background: #1a1a1a; padding: 10px; border-radius: 5px; border: 1px solid #333;">
+        <canvas id="netflowGraph" width="800" height="200" style="width: 100%; height: 200px;"></canvas>
+    </div>
+</fieldset>
+
+<fieldset class="cbi-section">
+    <legend><%:Recent Network Connections%></legend>
+    <div style="max-height: 500px; overflow-y: scroll;">
+        <table class="table cbi-section-table" id="netflow-table">
+            <thead>
+                <tr class="tr cbi-section-table-titles">
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Time</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Protocol</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">In Interface</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Out Interface</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Source</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">DNS (Src)</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Destination</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">DNS (Dst)</th>
+                    <th class="th" style="position: sticky; top: 0; z-index: 10;">Bytes</th>
+                </tr>
+            </thead>
+            <tbody id="netflow-table-body">
+                <tr><td colspan="9" class="td center">Loading data...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</fieldset>
+
+<script type="text/javascript">//<![CDATA[
+    var canvas = document.getElementById('netflowGraph');
+    var ctx = canvas.getContext('2d');
+    var dataPoints = new Array(60).fill(0);
+    var ifaceMap = {};
+    var arpMap = {};
+    var dnsCache = {};
+    var seenFlows = new Set();
+    var tableBody = document.getElementById('netflow-table-body');
+    var initialLoad = true;
+    var maxRows = 200;
+    var dnsLookupQueue = [];
+    var dnsLookupInProgress = false;
+
+    XHR.get("<%=url("admin/network/ipt_netflow/arp_map")%>", null, function(x) {
+        if (x && x.responseText) {
+            try { arpMap = JSON.parse(x.responseText); } catch(e) {}
+        }
+    });
+
+    XHR.get('<%=url('admin/network/ipt_netflow/iface_map')%>', null, function(x) {
+        if (x && x.responseText) {
+            try { ifaceMap = JSON.parse(x.responseText); } catch(e) {}
+        }
+    });
+
+    function drawGraph() {
+        if (canvas.width !== canvas.offsetWidth) canvas.width = canvas.offsetWidth;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = '#333';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for(var i = 1; i < 4; i++) {
+            var y = canvas.height * (i/4);
+            ctx.moveTo(0, y);
+            ctx.lineTo(canvas.width, y);
+        }
+        ctx.stroke();
+        ctx.strokeStyle = '#00ffaa';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        var step = canvas.width / 59;
+        var maxBps = Math.max.apply(null, dataPoints) * 1.2;
+        if (maxBps < 1000) maxBps = 1000;
+        for(var i = 0; i < dataPoints.length; i++) {
+            var x = i * step;
+            var y = canvas.height - ((dataPoints[i] / maxBps) * canvas.height);
+            if(i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.lineTo(canvas.width, canvas.height);
+        ctx.lineTo(0, canvas.height);
+        var gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
+        gradient.addColorStop(0, 'rgba(0, 255, 170, 0.4)');
+        gradient.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
+        ctx.fillStyle = gradient;
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.font = '14px sans-serif';
+        ctx.fillText("Max: " + (maxBps/1000).toFixed(1) + " kbps", 10, 20);
+        var currentKbps = (dataPoints[59]/1000).toFixed(1);
+        ctx.font = 'bold 16px sans-serif';
+        ctx.fillText("Current: " + currentKbps + " kbps", 10, canvas.height - 15);
+    }
+
+    window.setInterval(function() {
+        XHR.get('<%=url('admin/network/ipt_netflow/graph_data')%>', null, function(x, data) {
+            if (data && typeof data.bps !== 'undefined') {
+                dataPoints.shift();
+                dataPoints.push(data.bps);
+                drawGraph();
+            }
+        });
+    }, 1000);
+
+    function processDnsQueue() {
+        if (dnsLookupQueue.length === 0 || dnsLookupInProgress) return;
+        
+        var batch = dnsLookupQueue.splice(0, 50);
+        dnsLookupInProgress = true;
+        
+        XHR.get('<%=url('admin/network/ipt_netflow/dns_lookup')%>', { ips: batch.join(',') }, function(x, data) {
+            dnsLookupInProgress = false;
+            if (data) {
+                for (var i = 0; i < batch.length; i++) {
+                    var ip = batch[i];
+                    if (data[ip]) {
+                        var hostname = data[ip];
+                        if (hostname.endsWith('.')) hostname = hostname.slice(0, -1);
+                        dnsCache[ip] = hostname;
+                    } else {
+                        dnsCache[ip] = ip;
+                    }
+                    var els = document.querySelectorAll('td[data-dns-ip="' + ip + '"]');
+                    for (var j = 0; j < els.length; j++) {
+                        els[j].innerHTML = dnsCache[ip];
+                    }
+                }
+            }
+            if (dnsLookupQueue.length > 0) {
+                setTimeout(processDnsQueue, 100);
+            }
+        });
+    }
+
+    function queueDnsLookup(ip) {
+        if (dnsCache[ip]) return dnsCache[ip];
+        if (dnsLookupQueue.indexOf(ip) === -1) {
+            dnsLookupQueue.push(ip);
+        }
+        return 'Resolving...';
+    }
+
+    XHR.poll(2, '<%=url('admin/network/ipt_netflow/csv_data')%>', null,
+        function(x, data) {
+            if (x && x.responseText) {
+                var lines = x.responseText.split('\n');
+                var newRows = '';
+                
+                for (var i = 1; i < lines.length; i++) {
+                    var line = lines[i].trim();
+                    if (!line || line.indexOf('Summary') === 0 || line.indexOf('Sys:') === 0 || line.indexOf('Time window:') === 0 || line.indexOf('Total flows') === 0) continue;
+                    
+                    if (seenFlows.has(line)) continue;
+                    seenFlows.add(line);
+                    if (seenFlows.size > 5000) seenFlows.clear();
+                    
+                    var cols = line.split(',');
+                    if (cols.length < 17) continue;
+                    var ts = cols[0];
+                    var proto = cols[7];
+                    
+                    var srcMac = arpMap[cols[3]] ? "<br /><span style=\"font-size:10px;color:#aaa\">MAC: " + arpMap[cols[3]] + "</span>" : "";
+                    var dstMac = arpMap[cols[4]] ? "<br /><span style=\"font-size:10px;color:#aaa\">MAC: " + arpMap[cols[4]] + "</span>" : "";
+                    
+                    var src = cols[3] + ':' + cols[5] + srcMac;
+                    var dst = cols[4] + ':' + cols[6] + dstMac;
+                    var srcIP = cols[3];
+                    var dstIP = cols[4];
+                    var bytes = cols[12];
+                    
+                    var inIdx = cols[15];
+                    var outIdx = cols[16];
+                    var inName = ifaceMap[inIdx] || inIdx;
+                    var outName = ifaceMap[outIdx] || outIdx;
+                    
+                    if (srcIP === "127.0.0.1") inName = "lo";
+                    if (dstIP === "127.0.0.1") outName = "lo";
+                    
+                    var inStr = "-";
+                    if ((inIdx != "0" && inIdx != "65535") || inName === "lo") {
+                        inStr = '<span style="background:#1155cc;color:#fff;padding:2px 4px;border-radius:3px;font-size:10px;">' + inName + '</span>';
+                    }
+
+                    var outStr = "-";
+                    if ((outIdx != "0" && outIdx != "65535") || outName === "lo") {
+                        outStr = '<span style="background:#cc0000;color:#fff;padding:2px 4px;border-radius:3px;font-size:10px;">' + outName + '</span>';
+                    }
+
+                    var tr = '<tr class="tr">';
+                    tr += '<td class="td">' + ts + '</td>';
+                    tr += '<td class="td">' + proto + '</td>';
+                    tr += '<td class="td">' + inStr + '</td>';
+                    tr += '<td class="td">' + outStr + '</td>';
+                    tr += '<td class="td">' + src + '</td>';
+                    tr += '<td class="td" data-dns-ip="' + srcIP + '">' + queueDnsLookup(srcIP) + '</td>';
+                    tr += '<td class="td">' + dst + '</td>';
+                    tr += '<td class="td" data-dns-ip="' + dstIP + '">' + queueDnsLookup(dstIP) + '</td>';
+                    tr += '<td class="td">' + bytes + '</td>';
+                    tr += '</tr>';
+                    
+                    newRows = tr + newRows; 
+                }
+                
+                if (dnsLookupQueue.length > 0) {
+                    processDnsQueue();
+                }
+                
+                if (initialLoad) {
+                    tableBody.innerHTML = '';
+                    initialLoad = false;
+                }
+                
+                if (newRows !== '') {
+                    if (tableBody.innerHTML.indexOf('Loading data...') !== -1 || tableBody.innerHTML.indexOf('No flows recorded') !== -1) {
+                        tableBody.innerHTML = '';
+                    }
+                    
+                    tableBody.insertAdjacentHTML('afterbegin', newRows);
+                    
+                    while (tableBody.children.length > maxRows) {
+                        tableBody.removeChild(tableBody.lastChild);
+                    }
+                    
+                    for (var j = 0; j < tableBody.children.length; j++) {
+                        tableBody.children[j].className = 'tr cbi-rowstyle-' + (j % 2 ? '2' : '1');
+                    }
+                } else if (tableBody.children.length === 0) {
+                    tableBody.innerHTML = '<tr><td colspan="7" class="td center">No flows recorded yet. Waiting for flows...</td></tr>';
+                }
+            }
+        }
+    );
+    drawGraph();
+//]]></script>
+<%+footer%>

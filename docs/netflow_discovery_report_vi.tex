@@ -1,0 +1,1023 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[vietnamese]{babel}
+
+\usepackage{geometry}
+\geometry{a4paper, margin=1in}
+\usepackage[table]{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{caption}
+\usepackage{footnote}
+
+\AtBeginDocument{%
+  \renewcommand{\contentsname}{Mục lục}
+  \renewcommand{\figurename}{Hình}
+  \renewcommand{\tablename}{Bảng}
+  \renewcommand{\lstlistingname}{Đoạn mã}
+}
+
+\definecolor{crit}{HTML}{8C2A20}
+\definecolor{warncol}{HTML}{92600E}
+\definecolor{infocol}{HTML}{1E4E8C}
+\definecolor{okcol}{HTML}{0E6E58}
+\definecolor{codebg}{HTML}{F3F4F1}
+\definecolor{headerbg}{HTML}{E7ECE8}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=infocol,
+    filecolor=okcol,
+    urlcolor=infocol,
+    pdftitle={He Thong Xuat NetFlow va Do Quet Mang - Bao Cao Ky Thuat},
+    pdfauthor={Sgate Platform Engineering}
+}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=2,
+    frame=single,
+    rulecolor=\color{black!25},
+    framerule=0.3pt,
+    xleftmargin=2pt,
+    xrightmargin=2pt
+}
+
+\newcommand{\critsev}{\textcolor{crit}{\textbf{NGHIÊM TRỌNG}}}
+\newcommand{\warnsev}{\textcolor{warncol}{\textbf{CẢNH BÁO}}}
+\newcommand{\infosev}{\textcolor{infocol}{\textbf{THÔNG TIN}}}
+\newcommand{\oksev}{\textcolor{okcol}{\textbf{ỔN}}}
+
+\newenvironment{noteblock}[1]{%
+  \par\bigskip\noindent\textcolor{infocol}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{infocol}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{infocol}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\newenvironment{warnblock}[1]{%
+  \par\bigskip\noindent\textcolor{warncol}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{warncol}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{warncol}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\newenvironment{critblock}[1]{%
+  \par\bigskip\noindent\textcolor{crit}{\rule{\linewidth}{0.7pt}}\par\smallskip
+  \noindent\textbf{\textcolor{crit}{#1}}\par\smallskip\noindent
+}{%
+  \par\smallskip\noindent\textcolor{crit}{\rule{\linewidth}{0.7pt}}\bigskip
+}
+
+\title{\textbf{Hệ Thống Xuất NetFlow \& Dò Quét Mạng (Network Discovery)}\\[4pt]
+\Large Báo Cáo Kỹ Thuật -- Nền Tảng OpenWrt Sgate}
+\author{Tổng hợp từ mã nguồn workspace, dữ liệu telemetry thực tế trên thiết bị,\\ và session Antigravity \texttt{38d73099-79f6-4e61-8bf3-326f0f4a4017}}
+\date{Ngày báo cáo: 10-08-2026 \quad|\quad Dữ liệu thực địa gần nhất: 06-08-2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Trường} & \textbf{Giá trị} \\
+\midrule
+Nền tảng & Sgate -- OpenWrt 23.05, kernel 5.15.150 \\
+Đường truy cập & LAN \texttt{10.1.65.115} \quad Tailscale overlay \texttt{100.68.250.90} \\
+Phạm vi NetFlow & Traffic định tuyến của Sgate, xuất về \texttt{10.0.12.30:12055} \\
+Phạm vi Discovery A & \texttt{10.1.65.0/24} -- mạng LAN nội bộ của Sgate (dữ liệu collector thực) \\
+Phạm vi Discovery B & \texttt{192.168.88.0/24} -- phân đoạn mạng truy cập qua VPN (Nmap deep scan) \\
+Tình trạng & Đang hoạt động -- 1 rủi ro lệch cấu hình còn mở (Phần I, \S7--\S8) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\tableofcontents
+\newpage
+
+%==================================================================
+\part*{Phần I --- Hệ Thống NetFlow}
+\addcontentsline{toc}{part}{Phần I --- Hệ Thống NetFlow}
+%==================================================================
+
+Một bộ xuất flow (flow exporter) chạy trong kernel (\texttt{ipt\_NETFLOW} 2.5.1), được cài trên
+firewall Sgate, chuyển tiếp (relay) dữ liệu ra ngoài tới một collector, và đồng thời hiển thị
+trực tiếp qua một dashboard LuCI tự xây dựng. Phần này trình bày quy trình build, cấu hình đang
+chạy thực tế, tình trạng hoạt động của bộ export, và phân tích nguyên nhân gốc của sự cố mất dữ
+liệu được điều tra vào ngày 06-08-2026 -- bao gồm một phát hiện về độ lệch (drift) chưa từng xuất
+hiện trong bản báo cáo tóm tắt trước đó.
+
+\section{Luồng xử lý (Pipeline)}
+
+Ba thành phần tiêu thụ dữ liệu độc lập cùng đọc từ một nguồn export duy nhất trong kernel:
+
+\begin{lstlisting}[caption={Đường đi của dữ liệu NetFlow export}]
+[ipt_NETFLOW.ko]  --(hook vao x_tables, toan bo traffic duoc route)-->
+      |
+      v
+[127.0.0.1:2055]  (UDP socket noi bo, goi tin NetFlow PDU)
+      |
+      +--> [netflow_forwarder.py]  --(ma hoa lai thanh CSV)--> [10.0.12.30:12055 collector]
+      |
+      +--> [/proc/net/stat/ipt_netflow_flows]  --> [ipt_netflow.lua] --> [realtime.htm]
+\end{lstlisting}
+
+Kernel module xuất dữ liệu về chính loopback của nó; \texttt{netflow\_forwarder.py} chuyển tiếp
+lại toàn bộ các trường dữ liệu này tới một collector bên ngoài, trong khi controller LuCI đọc
+trực tiếp bảng flow trong \texttt{/proc} để phục vụ dashboard tại chỗ. Hai bên tiêu thụ dữ liệu
+này có hai kỳ vọng khác nhau, được cấu hình độc lập với nhau -- và nguyên nhân gốc ở \S7 nằm
+đúng ngay tại điểm giao nhau đó.
+
+\section{Build \& Đóng gói (Packaging)}
+
+\subsection{Nguồn gốc Upstream}
+
+Package này bắt nguồn từ \url{https://github.com/aabc/ipt-netflow}. Tài liệu build gốc của
+upstream (được giữ lại trong \texttt{package/network/ipt-netflow/Readme.md}) mô tả một quy trình
+tích hợp buildroot OpenWrt thủ công:
+
+\begin{lstlisting}[language=bash, caption={Quy trình build của upstream (giữ nguyên, không sửa)}]
+git clone https://github.com/openwrt/openwrt.git openwrt-trunk
+git clone https://github.com/aabc/ipt-netflow.git
+cd openwrt-trunk
+./scripts/feeds update -a
+ln -s ~/ipt-netflow/openwrt/ package/network/ipt-netflow
+make menuconfig   # Network/Netflow -> chon ca hai target
+make              # ~5 gio tren phan cung dong ar71xx
+\end{lstlisting}
+
+Ghi chú gốc của upstream được viết cho Chaos Calmer / Designated Driver trên chip Atheros
+AR7xx/AR9xx -- workspace hiện tại đã đưa cùng mã nguồn này lên nhắm vào OpenWrt 23.05 / kernel
+5.15, và đó chính là lý do ba patch local (\S2.3) trở nên cần thiết.
+
+\subsection{Các cờ cấu hình (configure flags) tại local}
+
+\texttt{package/network/ipt-netflow/Makefile} kích hoạt thêm một loạt tính năng mà template gốc
+của upstream không bật sẵn:
+
+\begin{lstlisting}[language=bash, caption={CONFIGURE\_ARGS tại local}]
+CONFIGURE_ARGS += \
+    --enable-natevents \
+    --enable-macaddress \
+    --enable-vlan \
+    --enable-direction \
+    --enable-aggregation \
+    --enable-promisc \
+    --promisc-mpls \
+    --enable-sampler=hash \
+    --disable-snmp-agent \
+    --disable-dkms
+\end{lstlisting}
+
+Lưu ý rằng \S3.2 cho thấy \texttt{promisc} và \texttt{natevents} đều đang báo \texttt{0} (tắt) ở
+thời điểm chạy thực tế dù đã được biên dịch sẵn (compiled in) -- việc build chỉ bật \emph{khả
+năng}, còn cấu hình đang chạy lại chọn không sử dụng nó. Đây là điểm cần nhớ khi phân tích hệ
+thống này: một tính năng có trong binary không đồng nghĩa với việc nó đang hoạt động trên đường
+truyền thực tế.
+
+\subsection{Các patch tương thích kernel}
+
+\begin{center}
+\begin{tabular}{@{}p{3.6cm}p{4.0cm}p{6.5cm}@{}}
+\toprule
+\textbf{Patch} & \textbf{Đối tượng} & \textbf{Nội dung sửa} \\
+\midrule
+\texttt{002-fix-murmur.patch} & phần cài đặt hàm hash & tương thích build hàm murmur-hash trên toolchain 23.05 \\
+\texttt{003-fix-ipt-netflow.patch} & \texttt{ipt\_NETFLOW.c:1936} & phạm vi truy xuất (visibility) của symbol -- xem diff bên dưới \\
+\texttt{999-fix-compile.patch} & header của cây build & tương thích tổng quát với header kernel 5.15 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[caption={003-fix-ipt-netflow.patch}]
+--- a/ipt_NETFLOW.c
++++ b/ipt_NETFLOW.c
+@@ -1936,7 +1936,7 @@
+-static void sk_error_report(struct sock *sk)
++void sk_error_report(struct sock *sk)
+\end{lstlisting}
+
+Kernel 5.15 thay đổi cách liên kết (linkage) kỳ vọng của \texttt{sk\_error\_report} trong callback
+báo lỗi socket; nếu giữ symbol ở dạng \texttt{static}, quá trình link sẽ thất bại khi build với
+header kernel mới. Mở rộng phạm vi truy xuất của symbol là toàn bộ nội dung của bản vá.
+
+\subsection{So sánh Upstream và Workspace local}
+
+\begin{center}
+\begin{tabular}{@{}p{3.2cm}p{5.0cm}p{5.7cm}@{}}
+\toprule
+\textbf{Thành phần} & \textbf{Upstream (\texttt{aabc/ipt-netflow})} & \textbf{Workspace local} \\
+\midrule
+Vị trí build & \texttt{openwrt/Makefile} & \texttt{package/network/ipt-netflow/Makefile}, gắn trực tiếp vào cây package của SDK \\
+Cờ cấu hình & chỉ dùng template cơ bản & bật thêm NAT-event, export MAC/VLAN, promisc, hash sampling ngay tại thời điểm build \\
+Patch kernel & không có patch nào trong thư mục \texttt{openwrt/} gốc & ba patch (\S2.3) dành cho kernel 5.15+ \\
+Init script & chỉ load module cơ bản & \texttt{ipt\_netflow.init} tùy biến: chỉnh sysctl + tự động chèn lại rule FORWARD/INPUT/OUTPUT \\
+Web interface & không có sẵn & đầy đủ LuCI: \texttt{ipt\_netflow.lua}, \texttt{realtime.htm}, \texttt{ipt\_netflow\_acl.json} \\
+Nguồn đọc procfs & chỉ \texttt{/proc/net/stat/ipt\_netflow} chuẩn & còn đọc thêm \texttt{ipt\_netflow\_flows} để lấy chi tiết từng flow cho dashboard \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{So sánh Package và triển khai thực tế (Live)}
+
+\begin{center}
+\begin{tabular}{@{}p{3.0cm}p{5.4cm}p{5.5cm}@{}}
+\toprule
+\textbf{Khía cạnh} & \textbf{Kỳ vọng của package} & \textbf{Thực tế trên Sgate} \\
+\midrule
+Phiên bản module & v2.5.1 (bản release đã tag) & \texttt{ipt\_NETFLOW 2.5.1} trên kernel 5.15.150 -- hoàn toàn giống nhau \\
+Backend firewall & extension \texttt{iptables} kiểu cũ (\texttt{libipt\_NETFLOW.so}) & \texttt{nf\_tables} (mặc định từ OpenWrt 22.03+) \\
+Chèn rule & \texttt{iptables -j NETFLOW} & \texttt{iptables -m netflow} báo lỗi ngay (\texttt{Couldn't load match `netflow'}); module vẫn hook trực tiếp \texttt{x\_tables} bất kể điều đó \\
+Bề mặt cấu hình & tham số dòng lệnh iptables & cây sysfs \texttt{/sys/module/ipt\_NETFLOW/parameters/} \\
+Đích export & do người dùng tự cấu hình & \texttt{127.0.0.1:2055} (loopback, sau đó forward tiếp -- \S1) \\
+Protocol & có thể chọn 5/9/10 & \emph{dự kiến} là 5, nhưng \emph{mặc định thực tế} lại là 9 -- nguyên nhân gốc của \S7 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Tài liệu tham chiếu cấu hình đầy đủ}
+
+\subsection{Tham số biên dịch (compile-time)}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.4cm}p{6.9cm}p{2.3cm}@{}}
+\toprule
+\textbf{Cờ} & \textbf{Tác dụng} & \textbf{Mặc định tại local} \\
+\midrule
+\texttt{--kdir=<path>} & đường dẫn tới header kernel & bắt buộc \\
+\texttt{--enable-natevents} & ghi log sự kiện dịch NAT (NAT event, IPv4) & \textbf{bật} \\
+\texttt{--enable-macaddress} & xuất địa chỉ MAC nguồn/đích ở Layer 2 (v9/IPFIX) & \textbf{bật} \\
+\texttt{--enable-vlan} & xuất VLAN ID 802.1Q (v9/IPFIX) & \textbf{bật} \\
+\texttt{--enable-direction} & xuất trường \texttt{flowDirection} (ingress=0/egress=1) & \textbf{bật} \\
+\texttt{--enable-aggregation} & luật tổng hợp (aggregation) flow & \textbf{bật} \\
+\texttt{--enable-promisc} & chế độ bắt gói kiểu promiscuous & \textbf{bật} (đã compile; đang tắt lúc chạy) \\
+\texttt{--promisc-mpls} & giải mã header MPLS ở chế độ promisc & \textbf{bật} \\
+\texttt{--enable-sampler=hash\textbar deterministic} & thuật toán sampling flow & \textbf{hash} \\
+\texttt{--enable-snmp-rules} & chuyển đổi ifIndex theo SNMP & tắt \\
+\texttt{--enable-physdev} & báo cáo physical device khi qua bridge & tắt \\
+\texttt{--disable-snmp-agent} & tích hợp Net-SNMP agent & \textbf{đã tắt} \\
+\texttt{--disable-dkms} & hỗ trợ cài module động qua DKMS & \textbf{đã tắt} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Tham số runtime qua sysctl / sysfs}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{2.6cm}p{3.0cm}p{2.4cm}p{5.0cm}@{}}
+\toprule
+\textbf{Tham số} & \textbf{Alias sysctl} & \textbf{Giá trị thực tế} & \textbf{Ý nghĩa} \\
+\midrule
+\texttt{destination} & \texttt{net.netflow.destination} & \texttt{127.0.0.1:2055} & IP:port của collector \\
+\texttt{protocol} & \texttt{net.netflow.protocol} & \texttt{5} (sau khi sửa) & phiên bản export -- 5, 9, hoặc 10 (IPFIX) \\
+\texttt{active\_timeout} & \texttt{net.netflow.active\_timeout} & 1800 giây & tần suất flush cho các flow tồn tại lâu \\
+\texttt{inactive\_timeout} & \texttt{net.netflow.inactive\_timeout} & 15 giây & thời gian hết hạn cho flow rảnh (idle) \\
+\texttt{engine\_id} & \texttt{net.netflow.engine\_id} & 0--255 & trường Source Engine ID của NetFlow \\
+\texttt{refresh\_rate} & \texttt{net.netflow.refresh\_rate} & -- & tần suất refresh template v9/IPFIX (theo số gói) \\
+\texttt{timeout\_rate} & \texttt{net.netflow.timeout\_rate} & -- & tần suất refresh template v9/IPFIX (theo giây) \\
+\texttt{maxflows} & \texttt{net.netflow.maxflows} & 2.000.000 & số flow đồng thời tối đa \\
+\texttt{hashsize} & \texttt{net.netflow.hashsize} & 502.721 & số bucket trong bảng hash flow ($\sim$3.9\,MB) \\
+\texttt{sndbuf} & \texttt{net.netflow.sndbuf} & 212.992 byte & bộ đệm gửi (send buffer) của socket export \\
+\texttt{debug} & \texttt{net.netflow.debug} & 0 & ghi log chi tiết ra \texttt{dmesg} \\
+\texttt{promisc} & \texttt{net.netflow.promisc} & 0 & bật/tắt chế độ bắt gói promiscuous \\
+\texttt{natevents} & \texttt{net.netflow.natevents} & 0 & bật/tắt export sự kiện NAT \\
+\texttt{exportcpu} & \texttt{net.netflow.exportcpu} & $-1$ & ghim (pin) thread export vào một core CPU cụ thể \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Cách dùng target iptables (đường cũ, không dùng trên \texttt{nf\_tables})}
+
+\begin{lstlisting}[language=bash]
+iptables -A FORWARD -j NETFLOW
+iptables -A INPUT   -j NETFLOW
+iptables -A OUTPUT  -j NETFLOW
+
+# theo tung interface cu the
+iptables -I FORWARD -i eth0 -j NETFLOW   # chi bat traffic ingress tren eth0
+iptables -I OUTPUT  -o eth1 -j NETFLOW   # chi bat traffic egress tren eth1
+\end{lstlisting}
+
+\texttt{ipt\_netflow.init} (\S7.3) vẫn thực hiện việc chèn rule này một cách phòng thủ ở mỗi lần
+start, dù nó hoàn toàn không có tác dụng trên \texttt{nf\_tables} -- vô hại, nhưng cần biết rằng
+đây là đoạn code chết (dead code) trên đúng dòng firmware này.
+
+\section{Kiểm toán tác động lên hệ điều hành}
+
+\begin{center}
+\begin{tabular}{@{}p{3.4cm}p{3.0cm}p{7.9cm}@{}}
+\toprule
+\textbf{Nhóm} & \textbf{Có lưu lại không?} & \textbf{Chi tiết} \\
+\midrule
+Load kernel module & động (dynamic) & \texttt{insmod ipt\_NETFLOW.ko} vào kernel 5.15.150 đang chạy; binary tại \texttt{/lib/modules/5.15.150/ipt\_NETFLOW.ko} \\
+Namespace sysctl & động, qua sysfs & đăng ký \texttt{net.netflow.*} tại \texttt{/sys/module/ipt\_NETFLOW/parameters/} \\
+Hệ thống file & \textcolor{okcol}{không} & không có thay đổi gì trong \texttt{/etc/sysctl.conf} hay \texttt{/etc/modules.d/} \\
+Routing / iptables & động & hook trực tiếp vào \texttt{x\_tables}; không đổi \texttt{ip\_forward}, MTU, policy mặc định hay bảng route \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Khi unload (\texttt{rmmod ipt\_NETFLOW}), toàn bộ namespace \texttt{net.netflow.*} được gỡ đăng
+ký sạch sẽ và bộ nhớ kernel được giải phóng -- module không để lại dấu vết gì sau khi gỡ, đồng
+nghĩa với việc mọi tham số đã tinh chỉnh ở \S3.2 sẽ mất \emph{cả khi unload lẫn khi reboot}, trừ
+khi có thứ gì đó áp lại các tham số này ngay tại thời điểm module được load. Chính sự thật này là
+điểm mấu chốt của toàn bộ sự cố ở \S7.
+
+\section{Tải quan sát được \& Tình trạng export}
+
+\begin{lstlisting}[caption={Dữ liệu thô đọc từ \texttt{/proc/net/stat/ipt\_netflow}}]
+ipt_NETFLOW 2.5.1, srcversion (null); aggr dir llist mac promisc+mpls samp-h vlan
+Protocol version 5 (netflow)
+Timeouts: active 1800s, inactive 15s. Maxflows 2000000
+Flow sampling is disabled.
+Promisc hack is disabled (observed 0 packets, discarded 0).
+Flows: active 27 (peak 683 reached 0d0h3m ago), mem 3932K, worker delay 10/100 [1..10]
+Hash: size 502721 (mem 3927K), metric 1.00 [1.00, 1.00, 1.00].
+  InHash: 98 pkt, 15K, InPDU 11, 3322.
+Rate: 0 bits/sec, 0 packets/sec; Avg 1 min: 457 bps, 0 pps; 5 min: 6344 bps, 0 pps
+cpu0  traffic: 27281 pkt, 10MB   drop: 0
+cpu1  traffic: 14013 pkt, 1MB    drop: 0
+cpu2  traffic: 59410 pkt, 7MB    drop: 0
+cpu3  traffic: 17185 pkt, 2MB    drop: 0
+Total traffic: 117889 pkt, 22MB  drop: 0, 0K
+Export: Rate 0 B/s; Total 3775 pkts, 2MB, 51303 flows; Errors 0; Traffic lost 0
+sock0: 127.0.0.1:2055, sndbuf 212992, filled 1, peak 1
+       err: sndbuf reached 0, connect 0, cberr 3775, other 0
+\end{lstlisting}
+
+\textbf{Cách đọc chỉ số \texttt{cberr}.} 3.775 lỗi callback trên \texttt{sock0}, trong khi cả lỗi
+send-buffer và lỗi connect đều bằng 0, chính là dấu hiệu điển hình của một UDP socket đang gửi tới
+một port \emph{không có ai lắng nghe} -- khớp với việc export ở tầng kernel vẫn diễn ra đúng
+trong khi forwarder ở đầu nhận bị down giữa các lần restart được ghi lại ở \S7, không phải do mất
+gói trên đường export. Số liệu export cho thấy \textbf{không} mất gói và \textbf{không} mất byte
+nào trong toàn bộ quá trình.
+
+\subsection{Tham chiếu Protocol \& cờ TCP (để viết rule cho SIEM)}
+
+\begin{center}
+\begin{tabular}{@{}cp{3.2cm}p{9.5cm}@{}}
+\toprule
+\textbf{Proto \#} & \textbf{Tên} & \textbf{Ngữ cảnh thường gặp} \\
+\midrule
+1 & ICMP & ping, traceroute, dò quét IP-sweep \\
+2 & IGMP & quản lý group multicast \\
+6 & TCP & HTTP/S, SSH, RDP, SMB -- phần lớn các kết nối có trạng thái (stateful) \\
+17 & UDP & DNS, NTP, thoại/video, SNMP \\
+47 & GRE & đóng gói đường hầm VPN \\
+50 & ESP & mã hóa payload trong IPsec \\
+51 & AH & xác thực header trong IPsec \\
+89 & OSPF & định tuyến nội bộ (interior routing) \\
+132 & SCTP & báo hiệu trong viễn thông \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{center}
+\begin{tabular}{@{}cp{3.6cm}p{8.5cm}@{}}
+\toprule
+\textbf{Tổng cờ} & \textbf{Tổ hợp} & \textbf{Cách đọc} \\
+\midrule
+2 & SYN & yêu cầu mở kết nối; nếu lặp lại trên nhiều port đích với flow rất nhỏ (40--52\,byte) thì đây chính là dấu hiệu kinh điển của \textbf{Nmap -sS} \\
+16 & ACK & hiếm khi xuất hiện một mình; thường là dấu hiệu của \textbf{ACK-scan} \\
+18 & SYN+ACK & bước 2 của handshake -- phía đích đã chấp nhận \\
+17 & FIN+ACK & đóng kết nối bình thường \\
+20 & RST+ACK & bị từ chối -- port đóng hoặc bị firewall drop \\
+24 & PSH+ACK & đang truyền dữ liệu thật -- mẫu chiếm đa số ở các session web/SSH/RDP thực \\
+27 & FIN+SYN+PSH+ACK & toàn bộ một session ngắn được gộp vào đúng một bản ghi flow \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textit{Ví dụ heuristic cho SIEM:} \texttt{proto=6, flags=2}, kích thước gần như cố định
+$\sim$40--52\,byte, dàn trải trên nhiều port đích $\to$ cảnh báo port-scan. \texttt{proto=1} luôn
+đi kèm \texttt{flags=0} (ICMP không có cờ TCP) -- giá trị khác 0 ở đây là dấu hiệu bản ghi bị lỗi
+hoặc bị giả mạo. Các flow \texttt{PSH+ACK} (24) nhỏ, lặp lại liên tục tới port 22 với kích thước
+gần như không đổi là một heuristic hợp lý để phát hiện brute-force.
+
+\section{Phân tích nguyên nhân gốc --- sự cố mất dữ liệu ngày 06-08-2026}
+
+\subsection{Dòng thời gian}
+
+\begin{center}
+\begin{tabular}{@{}p{2.2cm}p{11.7cm}@{}}
+\toprule
+\textbf{Giờ (UTC+7)} & \textbf{Diễn biến} \\
+\midrule
+17:53:36 & Người dùng báo cáo: \textit{``investigate the cause of not receiving the packet.''} \\
+17:54:02 & Vá trực tiếp forwarder để nó in ra lỗi thay vì âm thầm bỏ qua; khởi động lại tiến trình. \\
+17:54:24 & Chạy lại forwarder qua SSH ở chế độ unbuffered để quan sát lỗi theo thời gian thực. \\
+18:20:31 & Xác nhận \texttt{netflow\_forwarder.py} đang forward đúng, sau đó kênh điều khiển SSH bị rớt (\texttt{Read from remote host 10.1.65.115: Connection timed out}). \\
+18:20:44 & Khởi động lại forwarder lần thứ hai, chạy hoàn toàn tách biệt (detached) ở nền, để một session điều khiển bị rớt không thể làm chết luồng dữ liệu nữa. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Nguyên nhân gốc}
+
+Đây là một sự cố do \textbf{lệch phiên bản giữa hai thành phần được cấu hình độc lập với nhau},
+không phải do crash hay mất gói:
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item Sau khi router reboot, \texttt{ipt\_NETFLOW.ko} được load lại và quay về giá trị mặc định
+  đã cấu hình sẵn cho phiên bản export -- \textbf{NetFlow v9} -- thay vì v5 như deployment này
+  mong muốn.
+  \item \texttt{netflow\_forwarder.py} được hardcode chỉ chấp nhận v5:
+  \begin{lstlisting}[language=Python]
+header = struct.unpack('!HHIIIIBBH', data[:24])
+version = header[0]
+...
+if version != 5: continue   # dong 38 -- am tham loai bo moi goi tin v9
+  \end{lstlisting}
+  \item Kết quả: kernel vẫn export flow đúng, forwarder vẫn nhận được từng gói UDP, và
+  \texttt{continue} âm thầm loại bỏ từng gói trước khi nó tới được collector -- trong khi
+  \texttt{except Exception: pass} ở cuối loop (dòng 70) đảm bảo không lỗi nào có thể lộ ra ngoài.
+\end{enumerate}
+
+\subsection{Vì sao giá trị mặc định lại quay về v9}
+
+Chính \texttt{ipt\_netflow.init} -- script chịu trách nhiệm áp lại các sysctl đã tinh chỉnh mỗi
+khi module start -- lại đặt giá trị mặc định của protocol là v9 khi không có override từ UCI:
+
+\begin{lstlisting}[language=bash, caption={ipt\_netflow.init, dòng 10}]
+config_get protocol main protocol "9"
+...
+sysctl -w net.netflow.protocol="$protocol" >/dev/null 2>&1
+\end{lstlisting}
+
+Nếu \texttt{/etc/config/ipt\_netflow} không có sẵn một entry rõ ràng \texttt{protocol '5'} -- hoặc
+trạng thái UCI đó không sống sót qua sự kiện reboot -- thì giá trị mặc định ngay trong chính init
+script sẽ âm thầm đưa hệ thống trở lại v9 ở mỗi lần boot tiếp theo. Đây chính là cơ chế thật sự
+phía sau câu chuyện ``router reboot rồi ngừng gửi dữ liệu'': không có gì bị crash, hệ thống chỉ
+đơn giản làm đúng theo những gì cấu hình mặc định của chính nó yêu cầu.
+
+\subsection{Bản vá đã áp dụng trực tiếp trên thiết bị}
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item Ép module đang chạy quay lại v5: \texttt{sysctl -w net.netflow.protocol=5}.
+  \item Sửa trực tiếp file \texttt{/etc/init.d/ipt\_netflow} \emph{trên router} để lưu v5 làm giá
+  trị mặc định thực sự, với mục đích ngăn tái diễn ở lần reboot kế tiếp.
+  \item Khởi động lại \texttt{netflow\_forwarder.py} ở chế độ daemon tách biệt (detached) sau một
+  lần kênh điều khiển SSH bị timeout không liên quan (xem dòng thời gian ở \S6.1), để luồng dữ
+  liệu không còn phụ thuộc vào việc session điều khiển có còn mở hay không.
+\end{enumerate}
+
+\begin{critblock}{Chưa xử lý --- lệch (drift) giữa workspace và thiết bị thực tế}
+Bản sửa trực tiếp trên \texttt{/etc/init.d/ipt\_netflow} được thực hiện ngay trên router qua SSH
+và \textbf{chưa từng được đưa ngược lại vào workspace này}. Bản checkout trong repository, tại
+\texttt{ipt\_netflow.init:10}, vẫn đang đọc \texttt{config\_get protocol main protocol "9"} --
+đúng giá trị mặc định đã gây ra sự cố. Tương tự, \texttt{netflow\_forwarder.py} trong workspace
+này vẫn còn đoạn \texttt{except Exception: pass} âm thầm ở dòng 70 -- đoạn đã được vá đi ngay
+trên thiết bị trong quá trình xử lý sự cố (\S7.1, 17:54:02) để lộ lỗi ra cho dễ quan sát.
+
+\textbf{Hậu quả:} nếu triển khai lại Sgate từ workspace này ở trạng thái hiện tại -- reflash, khôi
+phục từ package này, hoặc chuyển sang một router khác -- sẽ tái tạo chính xác lỗi vừa được chẩn
+đoán ở trên. Các bản vá đã tồn tại, nhưng chỉ tồn tại trên thiết bị thực tế mà thôi.
+\end{critblock}
+
+%==================================================================
+\part*{Phần II --- Hệ Thống Dò Quét / XDR}
+\addcontentsline{toc}{part}{Phần II --- Hệ Thống Dò Quét / XDR}
+%==================================================================
+
+Một agent dò quét endpoint (discovery agent) đẩy dữ liệu về một collector trung tâm và dashboard,
+được dùng để xây dựng danh mục tài sản (asset inventory) theo thời gian thực cho hai bối cảnh
+mạng khác nhau: mạng LAN của chính Sgate, và một phân đoạn mạng riêng được truy cập qua VPN để
+phục vụ đánh giá an ninh sâu hơn.
+
+\section{Pipeline \& kiến trúc agent}
+
+\begin{lstlisting}[caption={Pipeline của hệ thống discovery}]
+[endpoint_agent_cpp]  --(POST /ingest, JSON)-->  [xdr_collector.py :9753]
+   17 phuong thuc discovery                          |
+   C++17, khong phu thuoc thu vien ngoai, <5MB RAM     v
+                                              [xdr_state.json / dashboard/data.js]
+                                                          |
+                                                          v
+                                              [agent-dashboard/ -- bang tai san song]
+\end{lstlisting}
+
+Agent này đã đi qua hai thế hệ: bản Python thử nghiệm ban đầu (\texttt{endpoint\_agent.py}, hiện
+đã ngừng dùng) được thay thế bằng bản viết lại thuần C++17, lựa chọn vì lý do dung lượng nhỏ và
+khả năng chạy đa nền tảng. Cùng một mã nguồn build không cần sửa cho cả Linux/OpenWrt, macOS, và
+Windows:
+
+\begin{lstlisting}[language=bash, caption={Build đa nền tảng}]
+# Linux / OpenWrt / macOS
+g++ -O3 -std=c++17 endpoint_agent.cpp -o endpoint_agent_cpp -pthread
+
+# Windows, MSVC
+cl /EHsc /O2 /std:c++17 endpoint_agent.cpp /Fe:endpoint_agent.exe ws2_32.lib iphlpapi.lib
+
+# Windows, MinGW
+g++ -O3 -std=c++17 endpoint_agent.cpp -o endpoint_agent.exe -lws2_32 -liphlpapi -pthread
+\end{lstlisting}
+
+\begin{lstlisting}[language=bash, caption={Lịch chạy tự động (mỗi 15 phút)}]
+*/15 * * * * /path/to/endpoint_agent_cpp > /var/log/xdr_latest.json 2>&1
+\end{lstlisting}
+
+\subsection{17 phương thức discovery}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{4.3cm}p{6.4cm}@{}}
+\toprule
+\textbf{Tầng} & \textbf{Phương thức} & \textbf{Dữ liệu thu được} \\
+\midrule
+Layer 2 / neighbor & đọc ARP cache (\texttt{/proc/net/arp}), quét ARP, neighbor cache IPv6, tra MAC OUI & cặp MAC/IP đang hoạt động, danh tính nhà sản xuất \\
+Kiểm tra sống/chết & quét ICMP, \texttt{connect()} không chặn (non-blocking) trên 35+ port & host up/down, tập port đang mở \\
+Phân giải tên & reverse DNS, NetBIOS (NBNS, UDP 137), LLMNR (UDP 5355), mDNS (UDP 5353) & hostname, tên máy Windows, tên thiết bị Apple/IoT \\
+Discovery dịch vụ & SSDP/UPnP (\texttt{M-SEARCH}, UDP 1900), thương lượng SMB (139/445), probe RTSP (554) & danh tính IoT/NAS/camera, sự tồn tại share Windows, camera/NVR \\
+Fingerprint / banner & header HTTP \texttt{Server:}, trao đổi banner SSH, DHCP option 55/60 & phiên bản phần mềm, vai trò được DHCP gán \\
+Hợp nhất dữ liệu & gộp thread-safe qua hash toàn bộ nguồn trên & một bản ghi JSON cho mỗi host \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Ma trận phân loại thiết bị}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}p{10.0cm}@{}}
+\toprule
+\textbf{Loại} & \textbf{Tổ hợp tín hiệu nhận diện} \\
+\midrule
+Router / Gateway & IP kết thúc bằng \texttt{.1} + vai trò DHCP server + banner HTTP kiểu router \\
+PC / Laptop Windows & SMB (135/139/445) + hostname \texttt{DESKTOP-}/\texttt{LAPTOP-} + OUI Intel/Dell \\
+Server Windows & SMB + port database (1433/3306) hoặc VMware-auth (902) hoặc LDAP (389) \\
+Server Linux & banner OpenSSH + HTTP server + hostname kiểu Linux \\
+Máy Mac (Apple) & OUI Apple + OpenSSH 9.x / VNC (5900) + banner AirPlay (\texttt{AirTunes}) \\
+iPhone / iPad & OUI Apple + \texttt{IphoneSync} (62078) + mDNS AirPlay \\
+Điện thoại / Tablet Android & mẫu hostname (\texttt{Redmi}, \texttt{Galaxy}, \texttt{OPPO}, \texttt{Vivo}, ...) + OUI thiết bị di động \\
+Máy in mạng & IPP (631) + PJL (9100) + OUI Canon/HP/Epson \\
+Camera IP / NVR & RTSP (554) + OUI Hikvision/Dahua/Axis \\
+NAS & OUI Synology/QNAP + SMB + banner HTTP \texttt{DSM}/\texttt{QTS} \\
+Raspberry Pi & OUI Raspberry Pi + banner SSH + mDNS \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Cấu trúc dữ liệu đầu ra (schema)}
+
+\begin{lstlisting}[caption={JSON đầu ra của agent (ví dụ từ README\_CPP\_AGENT.md)}]
+{
+  "timestamp": 1784803920,
+  "scanner_ip": "192.168.88.114",
+  "total_discovered": 28,
+  "neighbors": [
+    {
+      "ip": "192.168.88.1",
+      "mac": "cc:71:90:a2:8b:90",
+      "vendor": "VNPT Technology",
+      "hostname": "_gateway",
+      "device_fingerprint": "Router / Gateway (DHCP Server)",
+      "open_ports": [
+        {"port": 22, "service": "SSH", "proto": "TCP", "banner": "SSH-2.0-dropbear"},
+        {"port": 80, "service": "HTTP", "proto": "TCP", "banner": "Server: server"}
+      ],
+      "sources": ["ARP", "C++ Native Scan"]
+    }
+  ]
+}
+\end{lstlisting}
+
+\section{Môi trường collector (trên Sgate)}
+
+Python 3.11.7 chạy từ một bản build tùy biến đặt tại \texttt{/mnt/data/usr/bin} -- không phải bản
+mặc định từ package-feed của OpenWrt -- thông qua
+\texttt{LD\_LIBRARY\_PATH=/mnt/data/usr/lib}.
+
+\subsection{Các package Python đã cài}
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{4.4cm}p{2.2cm}p{7.1cm}@{}}
+\caption{Các package Python theo \texttt{opkg list-installed}} \\
+\toprule
+\textbf{Package} & \textbf{Phiên bản} & \textbf{Chức năng} \\
+\midrule
+\endfirsthead
+\multicolumn{3}{l}{\textit{(tiếp theo)}}\\
+\toprule
+\textbf{Package} & \textbf{Phiên bản} & \textbf{Chức năng} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\texttt{python3} & 3.11.7-1 & interpreter đầy đủ \\
+\texttt{python3-base} & 3.11.7-1 & core tối giản \\
+\texttt{libpython3-3.11} & 3.11.7-1 & thư viện C dùng chung \\
+\texttt{python3-asyncio} & 3.11.7-1 & networking bất đồng bộ (async I/O) \\
+\texttt{python3-cgi} & 3.11.7-1 & xử lý HTTP theo CGI \\
+\texttt{python3-cgitb} & 3.11.7-1 & quản lý traceback cho script CGI \\
+\texttt{python3-codecs} & 3.11.7-1 & encode/decode dữ liệu \\
+\texttt{python3-ctypes} & 3.11.7-1 & giao tiếp hàm ngoại (foreign-function interface) \\
+\texttt{python3-dbm} & 3.11.7-1 & giao diện DBM key-value \\
+\texttt{python3-decimal} & 3.11.7-1 & số học dấu chấm cố định (fixed-point) \\
+\texttt{python3-distutils} & 3.11.7-1 & công cụ đóng gói/build \\
+\texttt{python3-email} & 3.11.7-1 & parse email/MIME \\
+\texttt{python3-light} & 3.11.7-1 & bản core nhẹ \\
+\texttt{python3-logging} & 3.11.7-1 & logging chuẩn \\
+\texttt{python3-lzma} & 3.11.7-1 & nén LZMA \\
+\texttt{python3-multiprocessing} & 3.11.7-1 & song song hóa theo process \\
+\texttt{python3-ncurses} & 3.11.7-1 & giao diện terminal (UI) \\
+\texttt{python3-openssl} & 3.11.7-1 & binding tới OpenSSL \\
+\texttt{python3-pydoc} & 3.11.7-1 & sinh tài liệu tự động \\
+\texttt{python3-readline} & 3.11.7-1 & sửa dòng lệnh / tự hoàn thành \\
+\texttt{python3-sqlite3} & 3.11.7-1 & giao diện SQLite3 \\
+\texttt{python3-unittest} & 3.11.7-1 & framework unit test \\
+\texttt{python3-urllib} & 3.11.7-1 & client URL/HTTP \\
+\texttt{python3-uuid} & 3.11.7-1 & sinh UUID \\
+\texttt{python3-xml} & 3.11.7-1 & parse XML/DOM \\
+\end{longtable}
+\end{center}
+
+\subsection{Danh sách script}
+
+\begin{center}
+\begin{tabular}{@{}p{4.0cm}p{6.7cm}p{2.2cm}@{}}
+\toprule
+\textbf{Script} & \textbf{Vai trò} & \textbf{Tình trạng} \\
+\midrule
+\texttt{xdr\_collector.py} & web server + endpoint \texttt{/ingest}, port 9753, phục vụ dashboard (service \texttt{procd} tên \texttt{xdr-collector}, quan sát PID 24192) & \textcolor{okcol}{đang chạy} \\
+\texttt{endpoint\_agent.py} & scanner Python thế hệ cũ & đã ngừng dùng \\
+\texttt{netflow\_dumper(\_full).py} & bắt NetFlow v5 thô $\to$ CSV & standby \\
+\texttt{populate\_hosts.py} & bổ sung hostname cho bảng IP/MAC & standby \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Danh mục tài sản (Asset Inventory)}
+
+Có hai bộ dữ liệu độc lập, được lấy tại hai thời điểm khác nhau, cùng tồn tại trong workspace;
+cả hai được trình bày đầy đủ vì chúng mô tả hai góc nhìn khác nhau và không cái nào thay thế được
+cái kia.
+
+\subsection{Mạng LAN nội bộ của Sgate --- \texttt{10.1.65.0/24} (dữ liệu collector thực tế)}
+
+Lấy từ \texttt{sgate\_xdr\_state.json}, bảng thiết bị đã được collector tự gộp lại
+(\texttt{seen\_by: ["OpenWrt"]}, epoch lần thấy cuối \texttt{1784797221}). Host \texttt{.115} tự
+nhận diện chính nó qua \texttt{"sources": ["TCP Scan", "Self"]} với \texttt{hostname: "OpenWrt"}
+-- đây chính là Sgate tự quét phân đoạn mạng của mình, và cũng là cách xác nhận rằng địa chỉ LAN
+và địa chỉ Tailscale của nó (\S0) thực chất là cùng một node vật lý, không phải hai host riêng
+biệt.
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{1.9cm}p{2.7cm}p{2.9cm}p{2.8cm}p{3.3cm}@{}}
+\caption{Dữ liệu collector thực tế, \texttt{10.1.65.0/24}} \\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Port đáng chú ý} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{l}{\textit{(tiếp theo)}}\\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Port đáng chú ý} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+.65 & 14:b3:a1:52:2a:00 & Juniper Networks & Linux/macOS/Android (TTL$\le$64) & -- \\
+.68 & c0:18:03:b9:ce:1c & HP Inc. & Windows RDP host & 3389, 443 \\
+.71 & 5c:60:ba:b5:89:fa & HP Inc. & Máy in mạng (IPP/PJL) & 80, 443, 631, 8080, 9100 (nginx) \\
+.72 & cc:71:90:a2:8b:8e & VNPT Technology & Linux/macOS/Android & -- \\
+.73 & 30:b5:c2:88:33:99 & TP-Link & Linux/macOS/Android & -- \\
+.74 & f4:b5:20:6c:e6:9b & Biostar Microtech & \warnsev\ Windows Server & 80 (IIS 10.0), 135 (RPC/DCOM), \textbf{3306 (MySQL -- banner từ chối theo host)} \\
+.75 & 7c:8a:e1:b3:7a:e9 & Compal Information & Windows Domain Controller & 135, 139, 445 \\
+.80 & c0:18:03:b9:a5:5a & HP Inc. & \critsev\ Windows Domain Controller & 135, 139, 445, 3389, \textbf{3306 (MySQL 8.0.46, handshake đầy đủ)} \\
+.88 & 70:b5:e8:62:4e:83 & Dell Inc. & Windows RDP host & 3389 \\
+.93 & 70:b5:e8:35:a7:83 & Dell Inc. & Windows Domain Controller & 80, 135, 139, 443, 445, 3389 \\
+.96 & c0:18:03:b9:a5:89 & HP Inc. & Windows Domain Controller & 135, 139, 445 \\
+.100 & 9c:6b:00:ce:2b:46 & Unknown & host không xác định & -- \\
+.115 & 60:be:b4:2d:ea:28 & S-Bluetech co. & \textbf{chính Sgate} (tự quét) & 22 (dropbear), 53, 80, 443 \\
+.125 & 70:b5:e8:30:9a:44 & Dell Inc. & \warnsev\ custom endpoint & \textbf{3306 (MySQL -- banner từ chối theo host)} \\
+\end{longtable}
+\end{center}
+
+\begin{warnblock}{Nhận định về mạng này}
+Ngoài chính Sgate, còn mười bốn neighbor khác, và \emph{năm} trong số đó (.75, .80, .93, .96, và
+một phần ở .74) có tín hiệu dịch vụ đặc trưng của Windows domain -- SMB/RPC/RDP đi cùng nhau --
+khớp với việc phía sau firewall này thực sự có một domain Windows doanh nghiệp. Host \texttt{.80}
+trả lời đầy đủ handshake protocol MySQL 8.0.46 trên port 3306 mà không thấy có hạn chế nào ở tầng
+mạng; \texttt{.74} và \texttt{.125} trả về lỗi protocol MySQL nêu rõ tên \texttt{10.1.65.115}
+(\textit{``Host `10.1.65.115' is not allowed to connect to this M[ySQL server]''}) -- đây là kiểm
+tra quyền theo host (host-based grant), nên nó chứng minh port này đang sống và đang nói protocol
+MySQL, dù caller cụ thể này bị từ chối. Cả ba host này đều cần một rule firewall giới hạn port
+3306 chỉ cho các host ứng dụng đã biết, chứ không thể chỉ dựa vào grant theo host của MySQL.
+\end{warnblock}
+
+\subsection{Phân đoạn mạng qua VPN --- \texttt{192.168.88.0/24} (Nmap deep scan)}
+
+Nmap 7.99, TCP SYN + UDP + OS fingerprinting, quét ngày 23-07-2026. 27 host, 110 dịch vụ (56 TCP
++ 54 UDP).
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}p{1.6cm}p{2.6cm}p{2.6cm}p{2.9cm}p{3.9cm}@{}}
+\caption{Nmap deep scan, \texttt{192.168.88.0/24}} \\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Port đáng chú ý} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{l}{\textit{(tiếp theo)}}\\
+\toprule
+\textbf{IP} & \textbf{MAC} & \textbf{Vendor} & \textbf{Fingerprint} & \textbf{Port đáng chú ý} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+.1 & cc:71:90:a2:8b:90 & VNPT & Gateway / OpenWrt & 22, 53, 80, 443, 9000/tcp; 67,69,631,1701,3283/udp \\
+.100 & b6:31:2f:dc:cf:e5 & Unknown & Host im lặng & không có \\
+.107 & e4:5e:37:ba:a1:08 & Unknown & \warnsev\ Custom endpoint & \textbf{3306 (MariaDB 11.2.0)}, 5357 (UPnP) \\
+.112 & 1e:33:0d:08:8b:85 & Apple & macOS workstation & 22 (OpenSSH 9.9), 5900 (VNC), 5000/7000 (AirPlay) \\
+.113 & 58:6c:25:80:cb:f4 & Unknown & Custom endpoint & 80/443 (IIS 10.0), 5357 \\
+.114 & e8:6a:64:4d:a6:95 & Lenovo (LCFC) & \textbf{máy chạy scan} & -- \\
+.116 & ae:b2:a5:c7:a8:68 & Unknown & Im lặng (Linux/macOS/Android) & không có \\
+.119 & 92:65:d9:37:74:ec & Apple & Thiết bị Apple & 49152/tcp; 5353/udp \\
+.120 & 88:d8:2e:c5:af:da & Intel & Windows + DB & 135, 139, 445, \textbf{3306 (MySQL 8.0.44)} \\
+.124 & 54:14:f3:b2:d4:eb & Intel & Windows + IPSec VPN$^{\dagger}$ & 22 (OpenSSH-Win 9.5), 135, 139, 445, 500/4500 (IKE/NAT-T) \\
+.129 & 90:09:df:80:36:c1 & Intel & Im lặng & không có \\
+.132 & -- & -- & Im lặng (Linux/macOS/Android) & không có \\
+.135 & f0:1d:bc:91:76:e4 & Microsoft & Windows SMB host & 135, 139, 445 \\
+.140 & 54:14:f3:b2:d4:eb & Intel & \critsev\ Ubuntu, SSH hết hạn hỗ trợ$^{\dagger}$ & \textbf{22 (OpenSSH 7.2p2)}, 68, 69, 631, 5353 \\
+.144 & 28:d0:43:f6:2b:58 & Unknown & Im lặng & không có \\
+.149 & 2c:8d:b1:d3:79:e9 & Intel & Windows SMB host & 135, 139, 445 \\
+.157 & 60:f2:62:8d:bc:6a & Intel & Windows + VMware + IPSec & 135,139,445,902,2869,5357; 500/4500 \\
+.159 & 32:7b:b0:d5:0f:a8 & Liteon & Apple iOS endpoint & 62078 (iPhoneSync) \\
+.164 & -- & -- & Im lặng & không có \\
+.169 & f4:96:34:3a:17:22 & Intel & PC/Laptop Windows & chỉ 135 (host firewall đang bật) \\
+.172 & d0:39:57:28:62:2f & Liteon & \critsev\ Ubuntu, SSH hết hạn hỗ trợ & \textbf{22 (OpenSSH 7.2p2)}, 68, 69, 500, 631, 5353 \\
+.173 & ee:87:4c:45:db:de & Unknown & macOS multi-service & 88 (Kerberos), \textbf{3306 (MySQL, không xác thực)}, 5900, 5000/7000 \\
+.176 & be:f5:cc:79:89:d1 & Apple/Intel & Apple iOS (đã phân loại lại) & 62078 (iPhoneSync) \\
+.177 & d0:39:57:28:62:2f & Liteon & \warnsev\ MySQL server & \textbf{3306 (MySQL, không xác thực)} \\
+.178 & 7c:b2:7d:a0:23:0a & Intel & \critsev\ \texttt{h4x0rc.lan} -- Linux/ESX cổ & không thấy port nào (bị khóa chặt) \\
+.179 & -- & -- & Im lặng & không có \\
+.180 & 58:6c:25:80:cb:f4 & Intel & Windows + IIS + VMware + IPSec & 80,135,139,445,902,7070; 500/4500 \\
+\end{longtable}
+\end{center}
+
+\textit{$^{\dagger}$Xem ghi chú về chất lượng dữ liệu bên dưới -- \texttt{.124} và \texttt{.140}
+dùng chung một địa chỉ MAC trong dữ liệu scan gốc dù nhãn OS hoàn toàn mâu thuẫn với nhau.}
+
+\subsection{Chi tiết các thiết bị Apple (7 thiết bị)}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{1.6cm}p{7.1cm}p{5.2cm}@{}}
+\toprule
+\textbf{IP} & \textbf{Đặc điểm} & \textbf{Dịch vụ} \\
+\midrule
+.112 & macOS workstation/server & SSH (OpenSSH 9.9), VNC (Apple Remote Desktop), AirPlay/AirTunes 870.14.1 \\
+.173 & macOS multi-service (\texttt{Mac.local}) & VNC, AirPlay 870.14.1, MySQL (có kiểm soát truy cập), Redis 6379, RPC động \\
+.118 & AirPlay receiver (\texttt{Mac.lan}) & AirTunes/AirPlay 925.5.1 \\
+.119 & iPhone/di động & iPhoneSync (62078), RPC động \\
+.100 & Endpoint Apple & firewall ở chế độ stealth, không có port mở \\
+.159 & Endpoint iOS & iPhoneSync (62078) \\
+.176 & Endpoint Apple/Intel im lặng & không có port mở (được phân loại lại từ ``host tiêu chuẩn'' sau khi lần probe thứ hai phát hiện ra iPhoneSync) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Phân loại lại các host tiêu chuẩn (probe lại có chủ đích, 4 host)}
+
+\begin{center}
+\begin{tabular}{@{}p{1.6cm}p{4.5cm}p{7.9cm}@{}}
+\toprule
+\textbf{IP} & \textbf{Phân loại lại thành} & \textbf{Bằng chứng} \\
+\midrule
+.169 (\texttt{HNhung.lan}) & PC/Laptop Windows & 135/tcp mở, toàn bộ SMB/NetBIOS bị chặn -- host firewall đang hoạt động \\
+.176 & Điện thoại/tablet (iOS) & 62078/tcp \texttt{IphoneSync} trả lời ở lần probe thứ hai \\
+.178 (\texttt{h4x0rc.lan}) & Host tiêu chuẩn đã được khóa chặt & 22/tcp đóng (RST); mọi cổng khác đều \texttt{admin-prohibited} \\
+.144 (\texttt{Rivershen.lan}) & Offline / im lặng & không phản hồi bất kỳ probe TCP/UDP nào \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Phát hiện \& Đánh giá an ninh}
+
+\subsection{\texttt{h4x0rc.lan} --- phân tích sâu (192.168.88.178)}
+
+\begin{critblock}{NGHIÊM TRỌNG --- thiết bị cổ chưa được xác minh}
+\textbf{Danh tính.} Hostname tự đặt (không phải do vendor gán), MAC OUI \texttt{7C:B2:7D}
+(Intel), cách máy quét đúng một hop Wi-Fi.\\[4pt]
+\textbf{Fingerprint TCP/IP stack.} Nmap khớp với \textbf{Linux 2.6.11--2.6.39 / VMware ESX
+3.0.2} -- phần mềm có tuổi đời từ 2005--2007, tới giờ đã mang hàng trăm CVE được công bố công
+khai.\\[4pt]
+\textbf{Tình trạng firewall.} Port 22 trả về \texttt{RST} trần; mọi port khác được probe đều trả
+\texttt{ICMP admin-prohibited}; mọi probe UDP đều bị bỏ qua hoàn toàn. Đây là một host được khóa
+chặt có chủ đích, không phải một thiết bị bị bỏ quên cẩu thả.\\[4pt]
+\textbf{Đánh giá.} Sự kết hợp giữa một hostname mang tính khiêu khích, một fingerprint kernel cổ,
+và việc lọc traffic gắt gao đọc giống một appliance đã được hardening, một VM nghiên cứu an ninh,
+hoặc một honeypot có chủ đích -- nhưng tuổi đời của kernel đồng nghĩa với việc firewall hiện tại
+là \emph{control duy nhất} đứng trước một bề mặt tấn công (attack surface) rất lớn đã được biết
+đến. Cần xác định rõ danh tính (chủ sở hữu, mục đích, kế hoạch patch) thay vì để nó là ``cái host
+chặn hết mọi thứ nên chắc là an toàn.''
+\end{critblock}
+
+\subsection{Tổng hợp các phát hiện}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}cp{2.6cm}p{9.7cm}@{}}
+\toprule
+\textbf{Mức} & \textbf{Host} & \textbf{Phát hiện} \\
+\midrule
+\critsev & .178 \texttt{h4x0rc.lan} & Fingerprint Linux 2.6.x / ESX 3.0.2; chỉ được giảm thiểu rủi ro nhờ firewall của chính nó \\
+\critsev & .140 & OpenSSH 7.2p2 -- hết hạn hỗ trợ, \texttt{CVE-2016-6210}, \texttt{CVE-2016-10009} \\
+\critsev & .172 & Host thứ hai dùng đúng bản OpenSSH 7.2p2 đã hết hạn hỗ trợ \\
+\critsev & .80 (10.1.65.x) & MySQL 8.0.46 trả lời handshake đầy đủ mà không thấy giới hạn nào ở tầng mạng \\
+\warnsev & .107, .120, .173, .177 & MySQL/MariaDB có thể truy cập trên 3306/tcp; hai host trả lời ``unauthorized'' thay vì đóng cổng \\
+\warnsev & .74, .125 (10.1.65.x) & Lỗi từ chối theo host của MySQL xác nhận port 3306 đang sống và nói đúng protocol MySQL \\
+\warnsev & .124, .157, .180 & IPSec/IKE (UDP 500 + NAT-T 4500) lộ ra cùng với SMB/RPC đầy đủ \\
+\infosev & .176 & Chỉ được phân loại lại từ ``im lặng'' thành iOS Apple sau lần probe thứ hai -- các host im lặng luôn cần được kiểm tra lại \\
+\infosev & .124 / .140 & Trùng MAC giữa hai IP với nhãn OS mâu thuẫn -- vấn đề chất lượng dữ liệu, xem chi tiết bên dưới \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{noteblock}{Ghi chú về chất lượng dữ liệu}
+Báo cáo Nmap gốc liệt kê MAC \texttt{54:14:f3:b2:d4:eb} cho cả \texttt{.124} và \texttt{.140}, với
+hai nhãn thiết bị mâu thuẫn nhau (host VPN/Windows so với host Ubuntu chạy SSH). Đây gần như chắc
+chắn là lỗi sinh ra trong quá trình tạo báo cáo scan gốc, chứ không phải một NIC vật lý trả lời
+trên hai IP -- cả hai dòng đều được giữ nguyên trung thực trong \S4.2 ở trên, nhưng không nên
+hành động dựa trên phân loại của bất kỳ host nào trong hai host này cho tới khi có một lần probe
+lại riêng cho từng host để làm rõ.
+\end{noteblock}
+
+\section{Hình minh họa Topology (mang tính mô phỏng)}
+
+Các hình dưới đây là sơ đồ mạng \textbf{mô phỏng / minh họa}, được tạo ra cho mục đích trình bày
+-- một topology doanh nghiệp 10-PC tổng quát dùng để phân tích vị trí đặt NetFlow và tương quan
+dữ liệu cho SIEM. Chúng \textbf{không} mô tả đúng danh mục 27 host hay 15 host thực tế ở \S4; các
+hình này được đưa vào đây vì đó chính là hình ảnh mà phần còn lại của team vẫn quen gọi là ``sơ đồ
+NetFlow'', và cần nói rõ rằng bản đồ và lãnh thổ thực tế không phải là cùng một thứ.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{overall_topology.jpg}
+  \caption{Topology doanh nghiệp mô phỏng 3 tầng: firewall Layer-2 (NetFlow), SIEM, các endpoint PC, phân đoạn wireless.}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\linewidth]{star_topology_10pcs_styled.jpg}
+  \caption{Topology hình sao mô phỏng 10 PC, dùng cho các bài tập giả lập tấn công được nhắc tới ở \S8.}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{pc_mesh_tree.jpg}
+  \caption{Mesh discovery ngang hàng mô phỏng giữa 25 endpoint PC.}
+\end{figure}
+
+%==================================================================
+\part*{Phần III --- Đối Soát Working-tree}
+\addcontentsline{toc}{part}{Phần III --- Đối Soát Working-tree}
+%==================================================================
+
+\section{Các tệp chưa được theo dõi trong checkout SDK OpenWrt}
+
+Cả hai hệ thống đều để lại dấu vết thực sự, chưa được commit, trong checkout SDK \texttt{openwrt}
+này.
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}p{9.7cm}@{}}
+\toprule
+\textbf{Nhóm} & \textbf{Đường dẫn đại diện} \\
+\midrule
+Package NetFlow + LuCI & \texttt{package/network/ipt-netflow/}, \texttt{ipt-netflow/}, \texttt{ipt\_netflow.init}, \texttt{ipt\_netflow.lua}, \texttt{ipt\_netflow\_acl.json}, \texttt{realtime.htm}, \texttt{*.ipk} \\
+Dữ liệu capture NetFlow & \texttt{netflow\_stats.csv}, \texttt{raw\_netflow*.csv}, \texttt{netflow\_from\_firewall.csv}, \texttt{netflow\_forwarder.py} \\
+Agent discovery + dashboard & \texttt{endpoint\_agent.\{py,cpp\}}, \texttt{endpoint\_agent\_cpp}, \texttt{endpoint\_agent\_x86*}, \texttt{agent-dashboard/}, \texttt{XDR/} \\
+Kết quả scan đã lưu & \texttt{*\_scan.json}, \texttt{openwrt\_discovery\_results.\{json,csv\}}, \texttt{sgate\_xdr\_state.json} \\
+Nội dung liên quan, ngoài phạm vi báo cáo này & \texttt{attack\_simulation\_scenario.*}, \texttt{deploy\_*.sh}, các file topology \texttt{*.jpg}, \texttt{offline\_packages/} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Vì checkout này chính là SDK build của OpenWrt, không có nội dung nào ở trên nên được commit vào
+đây. \texttt{package/network/ipt-netflow/} là ngoại lệ duy nhất đáng để đưa lên upstream hoặc tách
+ra thành repository riêng -- ngay sau khi bản vá persistence qua reboot ở Phần I, \S7 được đưa
+ngược lại từ thiết bị thực tế.
+
+%==================================================================
+\part*{Phần IV --- Danh Mục Rủi Ro \& Hành Động Tiếp Theo}
+\addcontentsline{toc}{part}{Phần IV --- Danh Mục Rủi Ro \& Hành Động Tiếp Theo}
+%==================================================================
+
+\section{Bảng tổng hợp rủi ro}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}cp{5.4cm}p{6.8cm}@{}}
+\toprule
+\textbf{Mức} & \textbf{Rủi ro} & \textbf{Tình trạng} \\
+\midrule
+\critsev & \texttt{ipt\_netflow.init} trong workspace vẫn mặc định protocol v9; bản vá v5 trên thiết bị thực tế chưa được phản ánh ở đây & \textbf{còn mở} -- \S7.5 \\
+\critsev & \texttt{netflow\_forwarder.py} trong workspace vẫn âm thầm nuốt hết exception (dòng 70); bản vá debug đã áp trên thiết bị chưa được phản ánh ở đây & \textbf{còn mở} -- \S7.5 \\
+\critsev & \texttt{h4x0rc.lan} (.178) -- host Linux/ESX cổ chưa được xác minh & \textbf{còn mở} -- \S5.1 \\
+\critsev & Hai host Ubuntu chạy OpenSSH 7.2p2 hết hạn hỗ trợ (.140, .172) & \textbf{còn mở} -- \S5.2 \\
+\warnsev & Daemon forwarder đã phải khởi động lại thủ công hai lần sau khi kênh điều khiển bị rớt & đã giảm thiểu một phần (chạy detached); chưa có respawn được giám sát \\
+\warnsev & Năm endpoint MySQL/MariaDB bị lộ trên cả hai mạng & \textbf{còn mở} -- \S5.2 \\
+\warnsev & Ba endpoint IPSec/IKE đồng thời đóng vai trò host chia sẻ file/in ấn Windows đầy đủ & \textbf{còn mở} -- \S5.2 \\
+\infosev & Trùng MAC \texttt{.124}/\texttt{.140} -- vấn đề chất lượng dữ liệu scan & cần probe lại \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Các hành động khuyến nghị tiếp theo}
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Đưa các bản vá NetFlow trên thiết bị thực tế ngược lại vào workspace này.} Cập
+  nhật \texttt{ipt\_netflow.init:10} để mặc định \texttt{protocol} là \texttt{5}, và thay đoạn
+  \texttt{except Exception: pass} trần trong \texttt{netflow\_forwarder.py:70} bằng việc log lỗi
+  ra, đúng như đã triển khai thực tế trên thiết bị ngày 06-08-2026. Nếu không, lần reflash hoặc
+  triển khai lại tiếp theo từ repository này sẽ tái tạo đúng sự cố đã điều tra ở Phần I, \S7.
+  \item \textbf{Chuyển forwarder từ tiến trình detached sang service được giám sát.} Nó đã cần
+  khởi động lại thủ công hai lần sau khi kênh điều khiển bị gián đoạn; một service \texttt{procd}
+  (theo đúng mẫu của \texttt{xdr-collector}) sẽ tự động respawn nó.
+  \item \textbf{Xác định rõ danh tính \texttt{h4x0rc.lan}.} Xác nhận chủ sở hữu và mục đích trước
+  khi tin tưởng hoàn toàn vào firewall của chính nó làm control duy nhất chống lại một bề mặt tấn
+  công từ thời kernel 2.6.
+  \item \textbf{Patch, thay thế, hoặc cách ly hai host OpenSSH 7.2p2 hết hạn hỗ trợ}
+  (\texttt{.140}, \texttt{.172}) vào một VLAN hạn chế nếu chưa thể nâng cấp ngay.
+  \item \textbf{Hạn chế năm endpoint MySQL/MariaDB đang bị lộ} chỉ cho các host ứng dụng đã biết
+  ở tầng mạng -- grant theo host của MySQL (như thấy ở \texttt{.74}/\texttt{.125}) không thể thay
+  thế cho một rule firewall.
+  \item \textbf{Probe lại riêng từng host \texttt{.124} và \texttt{.140}} để làm rõ việc trùng địa
+  chỉ MAC trước khi hành động dựa trên phân loại của bất kỳ host nào trong hai host này.
+\end{enumerate}
+
+\newpage
+\appendix
+\section*{Phụ lục A --- Bản ghi JSON thực tế minh họa}
+\addcontentsline{toc}{section}{Phụ lục A --- Bản ghi JSON thực tế minh họa}
+
+\begin{lstlisting}[caption={\texttt{sgate\_xdr\_state.json}, host 10.1.65.80 (trích đoạn)}]
+"10.1.65.80": {
+  "ip": "10.1.65.80",
+  "mac": "c0:18:03:b9:a5:5a",
+  "vendor": "HP Inc.",
+  "hostname": "Unknown",
+  "device_fingerprint": "Windows Domain Controller / Enterprise Server",
+  "open_ports": [
+    {"port": 445, "service": "SMB"},
+    {"port": 3389, "service": "RDP"},
+    {"port": 139, "service": "NBSS"},
+    {"port": 135, "service": "RPC/DCOM"},
+    {"port": 3306, "service": "MySQL",
+     "banner": "<goi chao nhi phan MySQL 8.0.46, handshake protocol v10>"}
+  ],
+  "sources": ["TCP Scan", "ARP"],
+  "last_seen": 1784797221,
+  "seen_by": ["OpenWrt"]
+}
+\end{lstlisting}
+
+\section*{Phụ lục B --- Truy xuất nguồn gốc dữ liệu}
+\addcontentsline{toc}{section}{Phụ lục B --- Truy xuất nguồn gốc dữ liệu}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{4.6cm}p{8.7cm}@{}}
+\toprule
+\textbf{Nội dung} & \textbf{Nguồn dữ liệu} \\
+\midrule
+Build package \& các patch & \texttt{package/network/ipt-netflow/\{Makefile,patches/,Readme.md\}} \\
+Giá trị mặc định của init script (v9) & \texttt{ipt\_netflow.init} (workspace này, dòng 10) \\
+Bộ lọc phiên bản của forwarder & \texttt{netflow\_forwarder.py} (workspace này, dòng 38, 70) \\
+Thống kê NetFlow thực tế & ghi chú session \texttt{netflow\_stats.md} \\
+Tham chiếu Protocol/cờ TCP & ghi chú session \texttt{netflow\_protocol\_tcp\_flags\_reference.md} \\
+So sánh upstream/local và package/live & ghi chú session \texttt{local\_openwrt\_ipt\_netflow\_analysis.md}, \texttt{ipt\_netflow\_comparison.md} \\
+Kiểm toán tác động lên OS & ghi chú session \texttt{ipt\_netflow\_os\_changes\_audit.md} \\
+Dòng thời gian \& nguyên nhân gốc của sự cố & transcript Antigravity, session \texttt{38d73099-...}, bước 3358--3399 \\
+Kiến trúc agent C++ & ghi chú session \texttt{README\_CPP\_AGENT.md} \\
+Môi trường Python/collector & ghi chú session \texttt{python\_packages\_and\_services\_audit.md} \\
+Danh mục thực tế 10.1.65.0/24 & \texttt{sgate\_xdr\_state.json} (workspace này) \\
+Deep scan 192.168.88.0/24 & ghi chú session \texttt{nmap\_scan\_results.md}, \texttt{apple\_devices\_scan.md}, \texttt{standard\_hosts\_scan.md} \\
+Phân tích sâu \texttt{h4x0rc.lan} & ghi chú session \texttt{h4x0rc\_investigation.md} \\
+Hình ảnh topology & \texttt{overall\_topology.jpg}, \texttt{star\_topology\_10pcs\_styled.jpg}, \texttt{pc\_mesh\_tree.jpg} (workspace này) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

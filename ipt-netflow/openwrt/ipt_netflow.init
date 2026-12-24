@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+START=99
+
+start() {
+    config_load ipt_netflow
+    config_get dest main destination "127.0.0.1:2055"
+    config_get promisc main promisc "0"
+    config_get active main active_timeout "30"
+    config_get inactive main inactive_timeout "15"
+    config_get protocol main protocol "10"
+    config_get natevents main natevents "0"
+    
+    sysctl -w net.netflow.destination="$dest" >/dev/null 2>&1
+    sysctl -w net.netflow.promisc="$promisc" >/dev/null 2>&1
+    sysctl -w net.netflow.natevents="$natevents" >/dev/null 2>&1
+    sysctl -w net.netflow.active_timeout="$active" >/dev/null 2>&1
+    sysctl -w net.netflow.inactive_timeout="$inactive" >/dev/null 2>&1
+    sysctl -w net.netflow.protocol="$protocol" >/dev/null 2>&1
+
+    # The iptables rules come from /etc/rc.local and the LuCI NetFlow page (iptables-legacy).
+    # Adding them here too would count every packet twice.
+}
+
+reload() {
+    start
+}
