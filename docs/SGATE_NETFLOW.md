@@ -272,8 +272,7 @@ Avoid restarting `netflow_socket` alone. The running relay keeps the old socket,
 
 1. *Active Timeout (min)* is labelled in minutes, but the module uses **seconds**.
 2. *NAT Events* has no effect: the installed module has no such setting.
-3. *Promiscuous Mode* does not add other hosts' traffic to the counts. It only switches the selected interfaces to promiscuous mode, and Linux discards those packets before iptables sees them.
-4. Most settings are lost at reboot (section 3.3).
+3. Most settings are lost at reboot (section 3.3).
 
 **NetFlow page**
 
