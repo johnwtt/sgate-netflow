@@ -9,6 +9,9 @@ iptables NETFLOW rules -> ipt_NETFLOW (IPFIX) -> 127.0.0.1:2055/udp -> relay -> 
 The relay turns each flow into one CSV row and keeps it in a 192 MB file on disk until the
 collector confirms it. The collector is not part of this repository.
 
+How it works on Sgate and in its web interface: [docs/SGATE_NETFLOW.md](docs/SGATE_NETFLOW.md)
+(Vietnamese: [docs/SGATE_NETFLOW_vi.docx](docs/SGATE_NETFLOW_vi.docx)).
+
 ## Contents
 
 | Path | Purpose | Location on Sgate |
